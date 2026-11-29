@@ -207,30 +207,97 @@ mod setup {
 }
 
 pub fn potential_conflicts() -> io::Result<Vec<&'static str>> {
-    let output = std::process::Command::new("tasklist.exe")
-        .args(["/FO", "CSV", "/NH"])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("tasklist failed"));
+    #[cfg(windows)]
+    {
+        processes::potential_conflicts()
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-    Ok([
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows process snapshot required",
+        ))
+    }
+}
+
+#[cfg(windows)]
+mod processes {
+    use std::{
+        ffi::c_void,
+        io,
+        mem::{size_of, zeroed},
+    };
+
+    const KNOWN: &[&str] = &[
         "icue.exe",
         "corsair.service.exe",
         "corsairdevicecontrolservice.exe",
         "icuedevicepluginhost.exe",
+        "corsairicueservice.exe",
         "openrgb.exe",
         "linkmystic.exe",
         "openlinkhub.exe",
         "fancontrol.exe",
-    ]
-    .into_iter()
-    .filter(|name| {
-        stdout.lines().any(|line| {
-            line.strip_prefix('"')
-                .and_then(|line| line.split_once('"'))
-                .is_some_and(|(image, _)| image == *name)
-        })
-    })
-    .collect())
+    ];
+
+    #[repr(C)]
+    struct ProcessEntry {
+        size: u32,
+        usage: u32,
+        process_id: u32,
+        heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_id: u32,
+        base_priority: i32,
+        flags: u32,
+        image: [u16; 260],
+    }
+    type Handle = *mut c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+        fn CloseHandle(snapshot: Handle) -> i32;
+    }
+    struct Snapshot(Handle);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            // SAFETY: The snapshot owns this valid kernel handle.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub fn potential_conflicts() -> io::Result<Vec<&'static str>> {
+        // SAFETY: TH32CS_SNAPPROCESS builds a system process snapshot and ignores PID.
+        let handle = unsafe { CreateToolhelp32Snapshot(2, 0) };
+        if handle as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = Snapshot(handle);
+        // SAFETY: ProcessEntry has only integer fields and is valid when zero-initialized.
+        let mut entry: ProcessEntry = unsafe { zeroed() };
+        entry.size = size_of::<ProcessEntry>() as u32;
+        // SAFETY: Snapshot is live and entry has the required size.
+        let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        let mut found = Vec::new();
+        while more != 0 {
+            let image = entry.image.split(|c| *c == 0).next().unwrap_or_default();
+            let image = String::from_utf16_lossy(image);
+            if let Some(&name) = KNOWN.iter().find(|name| image.eq_ignore_ascii_case(name))
+                && !found.contains(&name)
+            {
+                found.push(name);
+            }
+            // SAFETY: The live snapshot and initialized entry may be reused for the next item.
+            more = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(18) {
+            return Err(error);
+        }
+        found.sort_unstable();
+        Ok(found)
+    }
 }

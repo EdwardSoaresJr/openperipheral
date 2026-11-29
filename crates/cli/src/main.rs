@@ -3,7 +3,7 @@ use openperipheral_core::{
     inventory::{Inventory, Report, matches_vendor, vendor_id},
     transport::{Limits, Reply, Session, Simulated},
 };
-use openperipheral_corsair::{DEVICES, Family, Layout, firmware};
+use openperipheral_corsair::{Channel, DEVICES, Family, Layout, Sensor, firmware, telemetry};
 use openperipheral_windows::WindowsInventory;
 use std::{error::Error, io, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
 
@@ -144,26 +144,53 @@ fn doctor() -> Result<(), Box<dyn Error>> {
 fn simulate() -> Result<(), Box<dyn Error>> {
     let mut bytes = vec![0; 64];
     bytes[3..7].copy_from_slice(&[2, 3, 0xab, 0x01]);
-    let reply = Reply {
-        transaction: 1,
-        part: 0,
-        final_part: true,
-        age: Duration::ZERO,
-        bytes,
+    let sensor_report = |report_type, value: i16| {
+        let mut report = vec![0; 512];
+        report[4] = report_type;
+        report[6] = 2;
+        report[7] = 1;
+        report[11..13].copy_from_slice(&value.to_le_bytes());
+        report
     };
-    let mut session = Session::new(Simulated::new([Ok((reply, Duration::ZERO))]));
-    let bytes = session.transact(
-        Limits {
-            timeout: Duration::from_millis(100),
-            max_age: Duration::from_millis(100),
-            max_parts: 1,
-            max_bytes: 64,
-        },
-        &AtomicBool::new(false),
-    )?;
+    let events = [bytes, sensor_report(0x25, 1400), sensor_report(0x10, 285)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            Ok((
+                Reply {
+                    transaction: i as u64 + 1,
+                    part: 0,
+                    final_part: true,
+                    age: Duration::ZERO,
+                    bytes,
+                },
+                Duration::ZERO,
+            ))
+        });
+    let mut session = Session::new(Simulated::new(events));
+    let limits = Limits {
+        timeout: Duration::from_millis(100),
+        max_age: Duration::from_millis(100),
+        max_parts: 1,
+        max_bytes: 512,
+    };
+    let cancel = AtomicBool::new(false);
+    let layout = Layout::SyntheticUpstream;
+    let bytes = session.transact(limits, &cancel)?;
     println!(
         "SIMULATED DARK CORE firmware {}",
-        firmware(Layout::SyntheticUpstream, Family::DarkCoreWired, &bytes)?
+        firmware(layout, Family::DarkCoreWired, &bytes)?
     );
+    let fixture_channel = Channel {
+        index: 1,
+        device_type: 0,
+        model: 0,
+    };
+    for sensor in [Sensor::Speed, Sensor::Temperature] {
+        let bytes = session.transact(limits, &cancel)?;
+        for (channel, reading) in telemetry(layout, sensor, &bytes, &[fixture_channel])? {
+            println!("SIMULATED LINK channel {}: {reading:?}", channel.index);
+        }
+    }
     Ok(())
 }
