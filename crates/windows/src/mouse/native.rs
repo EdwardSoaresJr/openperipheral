@@ -168,7 +168,7 @@ fn report_ids(data: &Preparsed, kind: i32, mut buttons: u16, mut values: u16) ->
     if ids.is_empty() { None } else { Some(ids) }
 }
 
-fn descriptor(file: &Handle) -> Result<DescriptorEvidence, Error> {
+fn descriptor(file: &Handle, product: u16) -> Result<DescriptorEvidence, Error> {
     let mut attrs = Attributes {
         size: size_of::<Attributes>() as u32,
         vendor: 0,
@@ -177,7 +177,7 @@ fn descriptor(file: &Handle) -> Result<DescriptorEvidence, Error> {
     };
     // SAFETY: The file handle and sized attributes record are valid.
     if unsafe { HidD_GetAttributes(file.0, &mut attrs) } == 0
-        || (attrs.vendor, attrs.product) != (0x1b1c, 0x1b80)
+        || (attrs.vendor, attrs.product) != (0x1b1c, product)
     {
         return Err(Error::DescriptorMismatch);
     }
@@ -222,7 +222,7 @@ pub(super) fn inspect(shared: bool) -> Result<DescriptorEvidence, Error> {
         return Err(Error::DescriptorOpen(io::Error::last_os_error()));
     }
     let file = Handle(raw);
-    let mut evidence = descriptor(&file)?;
+    let mut evidence = descriptor(&file, 0x1b80)?;
     if crate::setup::mouse_path()? != path {
         return Err(Error::Disconnected);
     }
@@ -231,6 +231,99 @@ pub(super) fn inspect(shared: bool) -> Result<DescriptorEvidence, Error> {
         evidence.isolated_collection = Some(path);
     }
     Ok(evidence)
+}
+
+fn open_link(path: &[u16], active: bool) -> Result<Handle, Error> {
+    // SAFETY: The private caller supplies an exact, NUL-terminated SetupAPI path.
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            if active { 0xc000_0000 } else { 0 },
+            if active { 0 } else { 7 },
+            null_mut(),
+            3,
+            if active { 0x4000_0000 } else { 0 },
+            null_mut(),
+        )
+    };
+    if raw as isize == -1 {
+        let error = io::Error::last_os_error();
+        return Err(if active {
+            Error::TransportOpen(error)
+        } else {
+            Error::DescriptorOpen(error)
+        });
+    }
+    Ok(Handle(raw))
+}
+
+pub fn inspect_link() -> Result<DescriptorEvidence, Error> {
+    let path = crate::setup::hid_path(0x0c3f, 0)?;
+    let file = open_link(&path, false)?;
+    let evidence = descriptor(&file, 0x0c3f)?;
+    if crate::setup::hid_path(0x0c3f, 0)? != path {
+        return Err(Error::Disconnected);
+    }
+    Ok(evidence)
+}
+
+#[cfg(feature = "link-diagnostic")]
+pub struct LinkCollection(Handle);
+
+#[cfg(feature = "link-diagnostic")]
+pub fn with_link_collection<T>(
+    job: impl FnOnce(&LinkCollection) -> io::Result<T>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    if cfg!(test) || std::env::var_os("GITHUB_ACTIONS").is_some() {
+        return Err(Error::InvalidApproval.into());
+    }
+    let _lease = ProcessLease::acquire_named(r"Global\OpenPeripheral-LinkHub-Diagnostic-v1")?;
+    let path = crate::setup::hid_path(0x0c3f, 0)?;
+    let file = open_link(&path, true)?;
+    let evidence = descriptor(&file, 0x0c3f)?;
+    if evidence.input_bytes != 513
+        || evidence.output_bytes != 513
+        || evidence.input_report_ids.as_deref() != Some(&[0])
+        || evidence.output_report_ids.as_deref() != Some(&[0])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LINK descriptor mismatch: in={} out={} input IDs={:?} output IDs={:?}",
+                evidence.input_bytes,
+                evidence.output_bytes,
+                evidence.input_report_ids,
+                evidence.output_report_ids
+            ),
+        )
+        .into());
+    }
+    if crate::setup::hid_path(0x0c3f, 0)? != path {
+        return Err(Error::Disconnected.into());
+    }
+    Ok(job(&LinkCollection(file))?)
+}
+
+#[cfg(feature = "link-diagnostic")]
+impl LinkCollection {
+    pub fn exchange(
+        &self,
+        request: &[u8; 513],
+        budget: Duration,
+        cancel: &AtomicBool,
+    ) -> io::Result<[u8; 512]> {
+        let deadline = Instant::now() + budget.min(Duration::from_secs(1));
+        let mut output = *request;
+        let mut input = [0; 513];
+        transfer(&self.0, &mut output, true, deadline, cancel, None).map_err(io::Error::other)?;
+        transfer(&self.0, &mut input, false, deadline, cancel, None).map_err(io::Error::other)?;
+        if input[0] != 0 {
+            return Err(io::Error::other("LINK returned an unexpected report ID"));
+        }
+        let mut normalized = [0; 512];
+        normalized.copy_from_slice(&input[1..]);
+        Ok(normalized)
+    }
 }
 
 struct Pending<'a> {
@@ -308,11 +401,11 @@ fn check(deadline: Instant, cancel: &AtomicBool) -> Result<(), Error> {
 
 fn transfer(
     file: &Handle,
-    buffer: &mut [u8; LENGTH],
+    buffer: &mut [u8],
     write: bool,
     deadline: Instant,
     cancel: &AtomicBool,
-    evidence: &mut ExperimentEvidence,
+    mut evidence: Option<&mut ExperimentEvidence>,
 ) -> Result<(), Error> {
     check(deadline, cancel)?;
     // SAFETY: Null security and an unnamed manual-reset event are supported.
@@ -324,7 +417,7 @@ fn transfer(
         file,
         event: Handle(event),
         inflight: false,
-        tracked: true,
+        tracked: evidence.is_some(),
         completed_bytes: None,
         state: Box::new(Overlapped {
             internal: 0,
@@ -336,7 +429,7 @@ fn transfer(
     check(deadline, cancel)?;
     // SAFETY: The stack buffer is borrowed for the complete transfer and the
     // stable OVERLAPPED allocation is drained before the borrow ends.
-    if write {
+    if write && let Some(evidence) = evidence.as_deref_mut() {
         evidence.output_buffer_bytes = buffer.len();
         TRANSMISSION.store(1, Ordering::Release);
     }
@@ -345,7 +438,7 @@ fn transfer(
             WriteFile(
                 file.0,
                 buffer.as_ptr(),
-                LENGTH as u32,
+                buffer.len() as u32,
                 null_mut(),
                 &mut *operation.state,
             )
@@ -353,7 +446,7 @@ fn transfer(
             ReadFile(
                 file.0,
                 buffer.as_mut_ptr(),
-                LENGTH as u32,
+                buffer.len() as u32,
                 null_mut(),
                 &mut *operation.state,
             )
@@ -369,16 +462,18 @@ fn transfer(
     let result = finish(&mut operation, deadline, cancel);
     let completed_bytes = operation.completed_bytes;
     drop(operation);
-    if write {
-        evidence.transmitted_bytes = completed_bytes;
-        if let Some(count) = completed_bytes {
-            TRANSMISSION.store(if count == LENGTH { 2 } else { 3 }, Ordering::Release);
+    if let Some(evidence) = evidence {
+        if write {
+            evidence.transmitted_bytes = completed_bytes;
+            if let Some(count) = completed_bytes {
+                TRANSMISSION.store(if count == buffer.len() { 2 } else { 3 }, Ordering::Release);
+            }
+        } else if let Some(count) = completed_bytes {
+            evidence.record_input(&buffer[..count.min(buffer.len())]);
+            evidence.received_bytes = Some(count);
         }
-    } else if let Some(count) = completed_bytes {
-        evidence.record_input(&buffer[..count.min(buffer.len())]);
-        evidence.received_bytes = Some(count);
     }
-    if result? != LENGTH {
+    if result? != buffer.len() {
         return Err(Error::PartialTransfer);
     }
     Ok(())
@@ -413,7 +508,7 @@ pub(super) fn exchange(
         return Err(Error::TransportOpen(io::Error::last_os_error()));
     }
     let file = Handle(raw);
-    let descriptor = descriptor(&file)?;
+    let descriptor = descriptor(&file, 0x1b80)?;
     if !descriptor.supports_fixed_framing() {
         return Err(Error::DescriptorMismatch);
     }
@@ -425,9 +520,9 @@ pub(super) fn exchange(
     output[..REQUEST_PREFIX.len()].copy_from_slice(&REQUEST_PREFIX);
     check(deadline, cancel)?;
     ledger::reserve_active()?;
-    transfer(&file, &mut output, true, deadline, cancel, evidence)?;
+    transfer(&file, &mut output, true, deadline, cancel, Some(evidence))?;
     let mut input = [0; LENGTH];
-    transfer(&file, &mut input, false, deadline, cancel, evidence)?;
+    transfer(&file, &mut input, false, deadline, cancel, Some(evidence))?;
     normalize(&input)
 }
 

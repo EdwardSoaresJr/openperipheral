@@ -11,8 +11,12 @@ use std::{error::Error, io, path::PathBuf, sync::atomic::AtomicBool, time::Durat
 
 #[cfg(windows)]
 mod bench;
+#[cfg(windows)]
+mod fallback;
+#[cfg(all(windows, feature = "link-diagnostic"))]
+mod link_diagnostic;
 
-const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | link decode MAJOR TOPOLOGY SPEED TEMPERATURE | simulate | bench [guide|descriptor|descriptor-primary|prepare|recover|firmware]";
+const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | sensors cpu | link decode MAJOR TOPOLOGY SPEED TEMPERATURE | link fallback check [sensor.csv] | simulate | bench [guide|descriptor|descriptor-primary|prepare|recover|firmware]";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -37,6 +41,36 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
         ["devices", "list", rest @ ..] => devices(rest, None)?,
         ["devices", "export", _, rest @ ..] => devices(rest, Some(PathBuf::from(&args[2])))?,
         ["doctor"] => doctor()?,
+        #[cfg(windows)]
+        ["sensors", "cpu"] => {
+            let sample = openperipheral_windows::sensors::cpu_temperature()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "source": "OpenLinkHub Sensors",
+                    "celsius": sample.celsius,
+                    "sample_tick_ms": sample.sample_tick_ms,
+                    "age_ms": sample.age_ms
+                })
+            );
+        }
+        #[cfg(windows)]
+        ["link", "fallback", ..] => fallback::run(&args[2..])?,
+        #[cfg(windows)]
+        ["link", "descriptor"] => {
+            let caps = openperipheral_windows::link::inspect_link()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "device": "1B1C:0C3F interface 0 FF42:0001",
+                    "input_bytes": caps.input_bytes, "output_bytes": caps.output_bytes,
+                    "feature_bytes": caps.feature_bytes, "input_ids": caps.input_report_ids,
+                    "output_ids": caps.output_report_ids, "reports_transmitted": false
+                })
+            );
+        }
+        #[cfg(all(windows, feature = "link-diagnostic"))]
+        ["link", "diagnostic-approved"] => link_diagnostic::run()?,
         ["link", "decode", major, _, _, _] => decode_link(major.parse()?, &args[3..])?,
         ["protocols", "list"] => {
             for entry in DEVICES {

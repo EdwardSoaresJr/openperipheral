@@ -3,6 +3,14 @@ use openperipheral_core::inventory::{Entry, Inventory};
 use std::io;
 
 pub mod mouse;
+#[cfg(windows)]
+pub mod sensors;
+#[cfg(windows)]
+pub mod link {
+    pub use crate::mouse::native::inspect_link;
+    #[cfg(feature = "link-diagnostic")]
+    pub use crate::mouse::native::{LinkCollection, with_link_collection};
+}
 
 pub struct WindowsInventory;
 
@@ -118,6 +126,10 @@ mod setup {
 
     // Device paths are kept inside the transport boundary and never included in diagnostics.
     pub(super) fn mouse_path() -> Result<Vec<u16>, crate::mouse::Error> {
+        hid_path(0x1b80, 1)
+    }
+
+    pub(super) fn hid_path(product: u16, number: u8) -> Result<Vec<u16>, crate::mouse::Error> {
         const DETAIL_SIZE: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
         let os = || crate::mouse::Error::Os(io::Error::last_os_error());
         // SAFETY: The HID interface GUID is valid; remaining optional pointers are null.
@@ -199,7 +211,18 @@ mod setup {
             let mut ids = read(1)?;
             ids.extend(read(2)?);
             let entry = parse(Kind::Hid, &ids, None);
-            if crate::mouse::matches_mouse(&entry) {
+            let matched = if product == 0x1b80 && number == 1 {
+                crate::mouse::matches_mouse(&entry)
+            } else {
+                entry.kind == Kind::Hid
+                    && entry
+                        .id
+                        .is_some_and(|id| id.vendor == 0x1b1c && id.product == product)
+                    && entry.interface == Some(number)
+                    && entry.collection.is_none()
+                    && entry.usage == Some((0xff42, 1))
+            };
+            if matched {
                 // SAFETY: DevicePath starts at byte offset 4 within this Windows record.
                 let path = unsafe {
                     std::slice::from_raw_parts(
@@ -215,7 +238,15 @@ mod setup {
                 candidates.push((entry, path[..=end].to_vec()));
             }
         }
-        crate::mouse::unique(candidates)
+        if product == 0x1b80 && number == 1 {
+            return crate::mouse::unique(candidates);
+        }
+        let mut paths = candidates.into_iter().map(|(_, path)| path);
+        let path = paths.next().ok_or(crate::mouse::Error::NoMatch)?;
+        if paths.next().is_some() {
+            return Err(crate::mouse::Error::Ambiguous);
+        }
+        Ok(path)
     }
     struct Set(Handle);
     impl Drop for Set {

@@ -383,7 +383,9 @@ impl App {
             GetClientRect(self.window, &mut rect);
         }
         let (w, h) = (rect.right.max(640), rect.bottom.max(450));
-        let left = 234;
+        let compact = w < 850;
+        let left = if compact { 172 } else { 234 };
+        let nav_width = if compact { 137 } else { 180 };
         let span = w - left - 22;
         let side = if w >= 1080 { 236 } else { 0 };
         let profile_page = self.simulation && (2..=4).contains(&self.page);
@@ -400,10 +402,10 @@ impl App {
                 MoveWindow(ctrl, x, y, width, height, 1);
             }
         };
-        place(self.logo, 20, 20, 196, 34);
-        place(self.caption, 22, 76, 177, 23);
+        place(self.logo, 18, 20, left - 25, 34);
+        place(self.caption, 20, 76, nav_width, 23);
         for (i, ctrl) in self.nav.iter().enumerate() {
-            place(*ctrl, 18, 105 + i as i32 * 36, 180, 31);
+            place(*ctrl, 18, 105 + i as i32 * 36, nav_width, 31);
         }
         place(self.header, left, 17, span, 38);
         place(self.connection, left, 63, span, 28);
@@ -420,7 +422,7 @@ impl App {
         place(self.refresh, left, actions, 100, 31);
         place(self.export, left + 110, actions, 129, 31);
         place(self.simulate_button, left + 249, actions, 163, 31);
-        place(self.theme_button, 18, h - 76, 180, 32);
+        place(self.theme_button, 18, h - 76, nav_width, 32);
         let labels = self.profile_labels();
         let width = span / 4;
         for (index, (&button, label)) in self.profile_buttons.iter().zip(&labels).enumerate() {
@@ -703,6 +705,10 @@ impl App {
                     }
                     lines.push(String::new());
                 }
+                if let Some(link) = &status.physical_link {
+                    lines.extend(physical_link_lines(link, false));
+                    lines.push(String::new());
+                }
                 if self.page == 1
                     && let Some(inventory) = &status.inventory
                 {
@@ -888,11 +894,27 @@ impl App {
     fn link_page(&self, lighting: bool) -> String {
         if !self.simulation {
             return if lighting {
-                "Physical LINK lighting is unavailable. Enter simulation to preview colors."
+                "Physical LINK lighting is unavailable. Enter simulation to preview colors.".into()
             } else {
-                "Physical LINK telemetry is unavailable. Keep iCUE in control of cooling."
-            }
-            .into();
+                let cpu = self
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.independent_cpu_celsius)
+                    .map_or_else(|| "Unavailable".into(), |value| format!("{value:.1} °C"));
+                let mut heading = format!(
+                    "INDEPENDENT CPU TEMPERATURE\n\n{cpu} · OpenLinkHub Sensors, last refresh\n\n"
+                );
+                if let Some(link) = self
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.physical_link.as_ref())
+                {
+                    heading.push_str(&physical_link_lines(link, true).join("\n"));
+                } else {
+                    heading.push_str("LINK COOLING\nPhysical hub telemetry is unavailable. iCUE remains the cooling controller.");
+                }
+                heading
+            };
         }
         let Some(status) = &self.status else {
             return "Waiting for the simulated LINK snapshot.".into();
@@ -1009,6 +1031,43 @@ impl App {
             let _ = worker.join();
         }
     }
+}
+
+fn physical_link_lines(snapshot: &client::PhysicalLink, telemetry: bool) -> Vec<String> {
+    let age = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| {
+            now.as_secs().saturating_sub(snapshot.collected_unix_s)
+        });
+    let mut lines = vec![
+        "LINK HARDWARE SNAPSHOT  ·  CANDIDATE".into(),
+        format!("Firmware {}  ·  Sampled {age}s ago", snapshot.firmware),
+    ];
+    for device in &snapshot.devices {
+        lines.push(format!(
+            "\nPort {} · Channel {}   {}",
+            device.port, device.channel, device.name
+        ));
+        if telemetry {
+            let mut available = false;
+            if let Some(rpm) = device.fan_rpm {
+                lines.push(format!("  Fan        {rpm} RPM"));
+                available = true;
+            }
+            if let Some(rpm) = device.pump_rpm {
+                lines.push(format!("  Pump       {rpm} RPM"));
+                available = true;
+            }
+            if let Some(value) = device.coolant_tenths_c {
+                lines.push(format!("  Coolant    {:.1} °C", f32::from(value) / 10.0));
+                available = true;
+            }
+            if !available {
+                lines.push("  Telemetry unavailable".into());
+            }
+        }
+    }
+    lines
 }
 
 impl Drop for App {

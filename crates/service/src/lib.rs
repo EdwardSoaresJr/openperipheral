@@ -72,15 +72,17 @@ pub struct Status {
     inventory: Option<serde_json::Value>,
     simulated_components: &'static [SimulatedComponent],
     link_devices: Vec<LinkDevice>,
+    independent_cpu_celsius: Option<f32>,
+    physical_link: Option<Box<PhysicalLink>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct LinkDevice {
     channel: u8,
     port: u8,
     device_type: u8,
     model_id: u8,
-    name: &'static str,
+    name: String,
     led_count: Option<u8>,
     fan_rpm: Option<u16>,
     pump_rpm: Option<u16>,
@@ -94,13 +96,63 @@ impl From<link::Device> for LinkDevice {
             port: device.port,
             device_type: device.type_id,
             model_id: device.model_id,
-            name: device.name,
+            name: device.name.into(),
             led_count: device.led_count,
             fan_rpm: device.fan_rpm,
             pump_rpm: device.pump_rpm,
             coolant_tenths_c: device.coolant_tenths_c,
         }
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PhysicalLink {
+    source: String,
+    device: String,
+    collected_unix_s: u64,
+    firmware: String,
+    devices: Vec<LinkDevice>,
+}
+
+fn physical_link_snapshot() -> Option<PhysicalLink> {
+    use std::{
+        fs,
+        io::Read,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("OpenPeripheral")
+        .join("Diagnostics")
+        .join("link-snapshot.json");
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(65_537)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 65_536 {
+        return None;
+    }
+    let report: PhysicalLink = serde_json::from_slice(&bytes).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if report.source != "native_link_candidate"
+        || report.device != "1B1C:0C3F"
+        || report.collected_unix_s > now
+        || report.devices.len() > 255
+        || report.firmware.len() > 16
+        || !report
+            .firmware
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c == b'.')
+        || report
+            .devices
+            .iter()
+            .any(|device| device.name.len() > 80 || device.name.chars().any(char::is_control))
+    {
+        return None;
+    }
+    Some(report)
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +285,11 @@ impl<I: Inventory> Service<I> {
             } else {
                 Vec::new()
             },
+            independent_cpu_celsius: independent_cpu(mode),
+            physical_link: (mode == Mode::PassiveInventory)
+                .then(physical_link_snapshot)
+                .flatten()
+                .map(Box::new),
         }
     }
 
@@ -262,6 +319,17 @@ impl<I: Inventory> Service<I> {
 }
 
 pub struct MockInventory;
+
+fn independent_cpu(mode: Mode) -> Option<f32> {
+    #[cfg(windows)]
+    if mode == Mode::PassiveInventory {
+        return openperipheral_windows::sensors::cpu_temperature()
+            .ok()
+            .map(|sample| sample.celsius);
+    }
+    let _ = mode;
+    None
+}
 impl Inventory for MockInventory {
     fn enumerate(&self) -> io::Result<Vec<Entry>> {
         Ok(DEVICES

@@ -289,8 +289,8 @@ fn descriptor(
     Ok(())
 }
 
-#[cfg(feature = "mouse-firmware-experiment")]
-mod cancellation {
+#[cfg(any(feature = "mouse-firmware-experiment", feature = "link-diagnostic"))]
+pub(crate) mod cancellation {
     use std::{
         io,
         sync::atomic::{AtomicBool, Ordering},
@@ -312,10 +312,10 @@ mod cancellation {
         0
     }
 
-    pub(super) struct ConsoleGuard;
+    pub(crate) struct ConsoleGuard;
 
     impl ConsoleGuard {
-        pub(super) fn install() -> io::Result<Self> {
+        pub(crate) fn install() -> io::Result<Self> {
             CANCEL.store(false, Ordering::Release);
             // SAFETY: The callback and its atomic state have process lifetime.
             if unsafe { SetConsoleCtrlHandler(handler, 1) } == 0 {
@@ -324,7 +324,7 @@ mod cancellation {
             Ok(Self)
         }
 
-        pub(super) fn signal(&self) -> &AtomicBool {
+        pub(crate) fn signal(&self) -> &AtomicBool {
             &CANCEL
         }
     }
