@@ -24,11 +24,15 @@ The locked Rust crate inventory below records published license declarations. Pr
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| windows-link | 0.2.1 | MIT OR Apache-2.0 |
+| windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | zmij | 1.0.23 | MIT |
 
 Future crates, build scripts, drivers, SDKs, installers and webview dependencies require review when introduced. Update the locked inventory and corresponding notices for each addition.
 
 Gate C uses the host's SetupAPI, HID and Kernel32 system libraries, adds no third-party crate, and keeps the exact locked upstream crate set. The vendored source bundle retains each crate's original notices and Cargo checksums. See [offline distribution](development-windows.md#offline-distribution).
+
+The desktop uses the two locked Microsoft bindings above and the host's built-in Win32 UI APIs. No web runtime, external font or artwork is bundled. The executable artifact includes crate license texts.
 
 ## Pinned upstream evidence and reuse
 

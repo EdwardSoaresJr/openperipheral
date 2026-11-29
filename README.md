@@ -24,6 +24,8 @@ The Gate B Rust CLI and workspace are documented in the [Windows development gui
 
 Gate C adds a [foreground status service and gated Windows HID adapter](docs/adr/0003-windows-hid-service.md). The [DARK CORE bench procedure](docs/protocols/gate-c-dark-core-bench.md) requires separate approval before any physical exchange.
 
+The [Windows desktop development build](docs/desktop-windows.md) includes passive inventory, diagnostics and a service-backed simulation. The [desktop decision](docs/adr/0004-windows-desktop.md) records the framework tradeoffs.
+
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md).

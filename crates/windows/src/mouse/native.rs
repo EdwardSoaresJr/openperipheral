@@ -137,6 +137,7 @@ struct Pending<'a> {
     event: Handle,
     state: Box<Overlapped>,
     inflight: bool,
+    tracked: bool,
 }
 
 impl Completion for Pending<'_> {
@@ -165,12 +166,18 @@ impl Completion for Pending<'_> {
 
     fn cancel_and_drain(&mut self) {
         if self.inflight {
+            if self.tracked {
+                TRACKER.cancelling();
+            }
             let mut count = 0;
             // SAFETY: CancelIoEx is scoped to this exact OVERLAPPED. Even if completion
             // races cancellation, GetOverlappedResult waits for terminal completion
             // before the worker releases the buffer, event or collection handle.
             unsafe {
                 CancelIoEx(self.file.0, &mut *self.state);
+                if self.tracked {
+                    TRACKER.draining();
+                }
                 GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 1);
             }
             self.inflight = false;
@@ -211,6 +218,7 @@ fn transfer(
         file,
         event: Handle(event),
         inflight: false,
+        tracked: true,
         state: Box::new(Overlapped {
             internal: 0,
             internal_high: 0,
@@ -253,8 +261,15 @@ fn transfer(
     Ok(())
 }
 
-pub(super) fn exchange(deadline: Instant, cancel: &AtomicBool) -> Result<[u8; LENGTH - 1], Error> {
+pub(super) fn exchange(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    approved_path: &[u16],
+) -> Result<[u8; LENGTH - 1], Error> {
     let path = crate::setup::mouse_path()?;
+    if path != approved_path {
+        return Err(Error::InvalidApproval);
+    }
     check(deadline, cancel)?;
     // SAFETY: The discovered path is NUL-terminated. Open one collection with no
     // sharing and overlapped I/O. Sharing failures are terminal for this attempt.
@@ -277,6 +292,7 @@ pub(super) fn exchange(deadline: Instant, cancel: &AtomicBool) -> Result<[u8; LE
     if crate::setup::mouse_path()? != path {
         return Err(Error::Disconnected);
     }
+    TRACKER.active()?;
     let mut output = [0; LENGTH];
     output[..REQUEST_PREFIX.len()].copy_from_slice(&REQUEST_PREFIX);
     transfer(&file, &mut output, true, deadline, cancel)?;
@@ -340,6 +356,7 @@ mod tests {
                 event,
             }),
             inflight: false,
+            tracked: false,
         };
         // SAFETY: The peer connected before this call; the records and test buffer remain live.
         assert_eq!(

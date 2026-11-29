@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One isolated firmware request. This gate provides no way to issue approval.
-use openperipheral_core::inventory::{Entry, Kind};
+use openperipheral_core::{
+    Firmware, HidIdentity, UsbId,
+    inventory::{Entry, Kind},
+};
 use std::{
     fmt, io,
     sync::atomic::{AtomicBool, Ordering},
@@ -10,10 +13,63 @@ use std::{
 const LENGTH: usize = 65;
 const TICK: Duration = Duration::from_millis(10);
 const REQUEST_PREFIX: [u8; 4] = [0, 8, 2, 0x13];
+mod session;
+pub use session::Phase;
+static TRACKER: session::Tracker = session::Tracker::new();
+#[cfg(windows)]
+static CALLER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Gate C.1 intentionally has no constructor, deserializer or CLI override.
+pub fn session_phase() -> Phase {
+    TRACKER.phase()
+}
+
+const TARGET: HidIdentity = HidIdentity {
+    usb: UsbId {
+        vendor: 0x1b1c,
+        product: 0x1b80,
+    },
+    interface: 1,
+    usage_page: 0xff42,
+    usage_id: 1,
+};
+
+/// There is no issuer, deserializer or CLI override in this gate.
+/// The operation is fixed by the type and consumes the grant by value.
 pub struct PhysicalApproval {
-    _private: (),
+    identity: HidIdentity,
+    collection: Vec<u16>,
+    qualified_firmware: Firmware,
+    report_id: u8,
+    input_len: usize,
+    output_len: usize,
+    session: std::num::NonZeroU64,
+    expires: Instant,
+    maximum_transactions: u8,
+}
+
+impl PhysicalApproval {
+    fn check(&self, session: std::num::NonZeroU64, now: Instant) -> Result<(), Error> {
+        if self.identity != TARGET
+            || self.session != session
+            || self.expires <= now
+            || self.maximum_transactions != 1
+            || self.report_id != 0
+            || self.input_len != LENGTH
+            || self.output_len != LENGTH
+            || self.collection.len() < 2
+            || self.collection.last() != Some(&0)
+            || self.collection[..self.collection.len() - 1].contains(&0)
+        {
+            return Err(Error::InvalidApproval);
+        }
+        Ok(())
+    }
+}
+
+/// A normalized wire response without a verified response-identity predicate.
+pub struct CandidateReply {
+    pub normalized: [u8; LENGTH - 1],
+    pub expected_firmware: Firmware,
 }
 
 #[derive(Debug)]
@@ -27,6 +83,8 @@ pub enum Error {
     UnexpectedReportId,
     Cancelled,
     Deadline,
+    InvalidApproval,
+    WorkerFailed,
     Os(io::Error),
 }
 impl fmt::Display for Error {
@@ -124,29 +182,45 @@ fn finish(
 /// issuance is implemented in a separately reviewed change.
 #[cfg(windows)]
 pub fn exchange_firmware_candidate(
-    _approval: PhysicalApproval,
+    approval: PhysicalApproval,
+    session: std::num::NonZeroU64,
     cancel: &AtomicBool,
-) -> Result<[u8; LENGTH - 1], Error> {
+) -> Result<CandidateReply, Error> {
     use std::sync::{Arc, mpsc};
-    let timeout = Duration::from_secs(2);
-    let deadline = Instant::now() + timeout;
+    let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
+    let now = Instant::now();
+    approval.check(session, now)?;
+    let deadline = (now + Duration::from_secs(2)).min(approval.expires);
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let (send, receive) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    TRACKER.begin()?;
+    if let Err(error) = std::thread::Builder::new()
         .name("openperipheral-hid-once".into())
         .spawn(move || {
-            let _ = send.send(native::exchange(deadline, &worker_stop));
+            let expected_firmware = approval.qualified_firmware;
+            let reply = TRACKER
+                .run(|| native::exchange(deadline, &worker_stop, &approval.collection))
+                .map(|normalized| CandidateReply {
+                    normalized,
+                    expected_firmware,
+                });
+            let _ = send.send(reply);
         })
-        .map_err(Error::Os)?;
+    {
+        TRACKER.released();
+        return Err(Error::Os(error));
+    }
     // A delayed driver cannot make the caller hold its wait indefinitely. The worker
     // keeps the file, event and buffers alive until Windows acknowledges completion.
     loop {
         let deadline_budget = deadline.saturating_duration_since(Instant::now());
         if cancel.load(Ordering::Acquire) || deadline_budget.is_zero() {
+            TRACKER.cancelling();
+            TRACKER.quarantine();
             stop.store(true, Ordering::Release);
             return Err(if cancel.load(Ordering::Acquire) {
                 Error::Cancelled
@@ -157,6 +231,8 @@ pub fn exchange_firmware_candidate(
         match receive.recv_timeout(TICK.min(deadline_budget)) {
             Ok(result) if cancel.load(Ordering::Acquire) || Instant::now() >= deadline => {
                 drop(result);
+                TRACKER.cancelling();
+                TRACKER.quarantine();
                 stop.store(true, Ordering::Release);
                 return Err(if cancel.load(Ordering::Acquire) {
                     Error::Cancelled
@@ -178,6 +254,41 @@ mod native;
 mod tests {
     use super::*;
     use openperipheral_core::UsbId;
+
+    #[test]
+    fn grant_rejects_expired_wrong_session_and_multiple_transactions() {
+        let now = Instant::now();
+        let session = std::num::NonZeroU64::MIN;
+        let mut grant = PhysicalApproval {
+            identity: TARGET,
+            collection: vec![65, 0],
+            qualified_firmware: Firmware {
+                major: 1,
+                minor: 2,
+                build: 3,
+            },
+            report_id: 0,
+            input_len: LENGTH,
+            output_len: LENGTH,
+            session,
+            expires: now + Duration::from_secs(60),
+            maximum_transactions: 1,
+        };
+        assert!(grant.check(session, now).is_ok());
+        assert!(matches!(
+            grant.check(std::num::NonZeroU64::new(2).unwrap(), now),
+            Err(Error::InvalidApproval)
+        ));
+        assert!(matches!(
+            grant.check(session, grant.expires),
+            Err(Error::InvalidApproval)
+        ));
+        grant.maximum_transactions = 2;
+        assert!(matches!(
+            grant.check(session, now),
+            Err(Error::InvalidApproval)
+        ));
+    }
 
     fn mouse() -> Entry {
         Entry {
