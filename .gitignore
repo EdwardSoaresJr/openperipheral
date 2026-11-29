@@ -3,3 +3,4 @@ openperipheral-inventory-*.json
 target/
 node_modules/
 dist/
+vendor/

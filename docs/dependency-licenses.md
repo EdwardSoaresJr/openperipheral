@@ -2,13 +2,31 @@
 
 | Included component | Scope | License and distribution |
 | --- | --- | --- |
-| OpenPeripheral PowerShell/C# code and tests | Repository source | GPL-3.0-only. Retain copyright and SPDX notices and provide the license and applicable corresponding source when distributing. |
+| OpenPeripheral PowerShell/C# and Rust code and tests | Repository source | GPL-3.0-only. Retain copyright and SPDX notices and provide the license and applicable corresponding source when distributing. |
 | Windows PowerShell 5.1 and inbox .NET Framework compiler/runtime | Host prerequisite | Microsoft Windows/platform terms. The repository ships scripts and original C# source, and does not bundle PowerShell, compiler or runtime binaries. |
 | Windows SetupAPI | Host OS API | Microsoft Windows platform terms. The diagnostic links at runtime to the system DLL, which is not redistributed. |
 | actions/checkout v4.2.2, `11bd71901bbe5b1630ceea73d27597364c9af683` | Hosted CI | MIT at the pinned commit. GitHub executes it in CI, and OpenPeripheral does not redistribute the action or its bundled dependencies. Preserve upstream license notices if redistribution is proposed. [Pinned license](https://github.com/actions/checkout/blob/11bd71901bbe5b1630ceea73d27597364c9af683/LICENSE) |
 | GitHub Actions Windows runner image | Hosted CI environment | `windows-2025` is a hosted image label with platform tooling under separate terms. The image and tools are not shipped. |
 
-The current repository has no Cargo, npm or other application package graph, vendored code, or shipped binary dependency. Future Rust crates, build scripts, drivers, SDKs, installers and webview dependencies require review when introduced. Add one row per direct and transitive shipped component at its exact version, with license evidence, notices, exceptions, source delivery and attribution before release.
+The Windows workflow also runs `actions/upload-artifact` at `ea165f8d65b6e75b540449e92b4886f43607fa02` under MIT. Both Actions are hosted tooling. [Pinned license](https://github.com/actions/upload-artifact/blob/ea165f8d65b6e75b540449e92b4886f43607fa02/LICENSE)
+
+The locked Rust crate inventory below records published license declarations. Prefer the MIT option where offered and preserve all applicable notices. Unicode-3.0 applies in addition to the selected license for unicode-ident. For binary redistribution, retain these notices and provide the applicable corresponding source, including build inputs. The rustc/Cargo toolchain and Microsoft build tools are build prerequisites. The source checkout does not vendor them or bundle a proprietary manufacturer SDK.
+
+| Crate | Version | Declared license |
+| --- | --- | --- |
+| itoa | 1.0.19 | MIT OR Apache-2.0 |
+| memchr | 2.8.3 | Unlicense OR MIT |
+| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
+| quote | 1.0.47 | MIT OR Apache-2.0 |
+| serde | 1.0.229 | MIT OR Apache-2.0 |
+| serde_core | 1.0.229 | MIT OR Apache-2.0 |
+| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| syn | 3.0.10 | MIT OR Apache-2.0 |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| zmij | 1.0.23 | MIT |
+
+Future crates, build scripts, drivers, SDKs, installers and webview dependencies require review when introduced. Update the locked inventory and corresponding notices for each addition.
 
 ## Pinned upstream evidence and reuse
 
