@@ -22,6 +22,21 @@ pub struct Snapshot {
     pub transmission: String,
     pub inventory: Option<Inventory>,
     pub simulated_components: Vec<Component>,
+    #[serde(default)]
+    pub link_devices: Vec<LinkDevice>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LinkDevice {
+    pub channel: u8,
+    pub port: u8,
+    pub device_type: u8,
+    pub model_id: u8,
+    pub name: String,
+    pub led_count: Option<u8>,
+    pub fan_rpm: Option<u16>,
+    pub pump_rpm: Option<u16>,
+    pub coolant_tenths_c: Option<i16>,
 }
 #[derive(Debug, Deserialize)]
 pub struct Capability {
@@ -111,7 +126,8 @@ fn decode(bytes: &[u8], simulation: bool) -> Result<Snapshot, Error> {
             "passive_inventory"
         }
         || value.inventory_available != value.inventory.is_some()
-        || (!simulation && !value.simulated_components.is_empty())
+        || (!simulation
+            && (!value.simulated_components.is_empty() || !value.link_devices.is_empty()))
     {
         return Err(Error::Invalid);
     }

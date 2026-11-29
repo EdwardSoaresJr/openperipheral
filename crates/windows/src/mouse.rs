@@ -145,6 +145,13 @@ pub fn confirm_recovery(confirmation: &str) -> Result<(), Error> {
     run_owned(ledger::recover)
 }
 
+#[cfg(all(windows, feature = "mouse-firmware-experiment"))]
+pub fn initialize_experiment_ledger() -> Result<(), Error> {
+    let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
+    TRACKER.begin()?;
+    run_owned(ledger::initialize_if_absent)
+}
+
 pub const DESCRIPTOR_CONFIRMATION: &str = "OPEN DARK CORE DESCRIPTOR ONLY";
 pub const PRIMARY_DESCRIPTOR_CONFIRMATION: &str = "OPEN SHARED DARK CORE DESCRIPTOR ONLY";
 
@@ -281,6 +288,7 @@ pub enum Error {
     Contended,
     ReservationUnavailable(io::Error),
     DescriptorOpen(io::Error),
+    TransportOpen(io::Error),
     RecoveryRequired,
     UnresolvedOperation,
     Disconnected,
@@ -300,11 +308,10 @@ impl fmt::Display for Error {
                 "diagnostic mutex unavailable (Win32 code {:?})",
                 e.raw_os_error()
             ),
-            Self::DescriptorOpen(e) => write!(
-                f,
-                "descriptor collection open failed (Win32 code {:?})",
-                e.raw_os_error()
-            ),
+            Self::DescriptorOpen(e) => write!(f, "descriptor collection CreateFileW failed: {e}"),
+            Self::TransportOpen(e) => {
+                write!(f, "exclusive read/write collection CreateFileW failed: {e}")
+            }
             Self::Os(e) => write!(
                 f,
                 "Windows HID operation failed (code {:?})",

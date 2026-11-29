@@ -14,6 +14,16 @@ fn reserve(store: &impl Store) -> Result<(), Error> {
     store.persist(1)
 }
 
+#[cfg(any(test, feature = "mouse-firmware-experiment"))]
+fn initialize_store_if_absent(store: &impl Store) -> Result<(), Error> {
+    match store.load() {
+        Err(Error::RecoveryRequired) => store.persist(0),
+        Ok(0) => Ok(()),
+        Ok(_) => Err(Error::UnresolvedOperation),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(windows)]
 mod registry {
     use super::*;
@@ -133,6 +143,11 @@ mod registry {
     pub(super) fn recover() -> Result<(), Error> {
         Key::open(true)?.persist(0)
     }
+
+    #[cfg(feature = "mouse-firmware-experiment")]
+    pub(super) fn initialize_if_absent() -> Result<(), Error> {
+        initialize_store_if_absent(&Key::open(true)?)
+    }
 }
 
 #[cfg(windows)]
@@ -148,6 +163,11 @@ pub(super) fn require_clear() -> Result<(), Error> {
 #[cfg(windows)]
 pub(super) fn recover() -> Result<(), Error> {
     registry::recover()
+}
+
+#[cfg(all(windows, feature = "mouse-firmware-experiment"))]
+pub(super) fn initialize_if_absent() -> Result<(), Error> {
+    registry::initialize_if_absent()
 }
 
 #[cfg(test)]
@@ -171,6 +191,21 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn initialization_leaves_existing_marker_untouched() {
+        let drive = Injected {
+            marker: Cell::new(1),
+            fail_flush: true,
+        };
+        assert!(matches!(
+            initialize_store_if_absent(&drive),
+            Err(Error::UnresolvedOperation)
+        ));
+        assert_eq!(drive.marker.get(), 1);
+        drive.marker.set(0);
+        initialize_store_if_absent(&drive).unwrap();
     }
 
     #[test]

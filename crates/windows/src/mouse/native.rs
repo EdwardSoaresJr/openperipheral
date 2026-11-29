@@ -410,7 +410,7 @@ pub(super) fn exchange(
         )
     };
     if raw as isize == -1 {
-        return Err(classify(io::Error::last_os_error()));
+        return Err(Error::TransportOpen(io::Error::last_os_error()));
     }
     let file = Handle(raw);
     let descriptor = descriptor(&file)?;

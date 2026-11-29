@@ -4,6 +4,8 @@ use openperipheral_core::{Firmware, HidIdentity, UsbId};
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod link;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Link,
@@ -24,6 +26,7 @@ pub enum Capability {
     Topology,
     Rpm,
     Temperature,
+    Rgb,
 }
 
 pub const DEVICES: &[DeviceDefinition] = &[
@@ -44,6 +47,7 @@ pub const DEVICES: &[DeviceDefinition] = &[
             Capability::Topology,
             Capability::Rpm,
             Capability::Temperature,
+            Capability::Rgb,
         ],
     },
     DeviceDefinition {
@@ -68,6 +72,8 @@ pub enum Layout {
     Unqualified,
     /// Offline fixture layout only. Never selected from an observed firmware or PnP revision.
     SyntheticUpstream,
+    /// User-supplied offline capture interpreted with unverified upstream framing.
+    OfflineCaptureCandidate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +95,7 @@ impl std::error::Error for Error {}
 fn qualified(layout: Layout) -> Result<(), Error> {
     match layout {
         Layout::Unqualified => Err(Error::UnknownFirmware),
-        Layout::SyntheticUpstream => Ok(()),
+        Layout::SyntheticUpstream | Layout::OfflineCaptureCandidate => Ok(()),
     }
 }
 

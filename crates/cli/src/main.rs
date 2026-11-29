@@ -3,14 +3,16 @@ use openperipheral_core::{
     inventory::{Inventory, Report, matches_vendor, vendor_id},
     transport::{Limits, Reply, Session, Simulated},
 };
-use openperipheral_corsair::{Channel, DEVICES, Family, Layout, Sensor, firmware, telemetry};
+use openperipheral_corsair::{
+    Channel, DEVICES, Family, Layout, LinkReports, Sensor, firmware, link, telemetry,
+};
 use openperipheral_windows::WindowsInventory;
 use std::{error::Error, io, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
 
 #[cfg(windows)]
 mod bench;
 
-const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | simulate | bench [guide|descriptor|descriptor-primary|prepare|recover|firmware]";
+const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | link decode MAJOR TOPOLOGY SPEED TEMPERATURE | simulate | bench [guide|descriptor|descriptor-primary|prepare|recover|firmware]";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -35,6 +37,7 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
         ["devices", "list", rest @ ..] => devices(rest, None)?,
         ["devices", "export", _, rest @ ..] => devices(rest, Some(PathBuf::from(&args[2])))?,
         ["doctor"] => doctor()?,
+        ["link", "decode", major, _, _, _] => decode_link(major.parse()?, &args[3..])?,
         ["protocols", "list"] => {
             for entry in DEVICES {
                 println!(
@@ -53,6 +56,49 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
         ["simulate"] => simulate()?,
         _ => return Err(invalid(USAGE).into()),
     }
+    Ok(())
+}
+
+fn decode_link(major: u8, paths: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
+    use io::Read;
+    let reports = paths
+        .iter()
+        .map(|path| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(1025)
+                .read_to_end(&mut bytes)?;
+            if !matches!(bytes.len(), 512 | 1024) {
+                return Err(invalid(
+                    "expected one or two normalized 512-byte reports per file",
+                ));
+            }
+            Ok(bytes)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let frame = |index: usize| LinkReports {
+        first: &reports[index][..512],
+        continuation: reports[index].get(512..).filter(|tail| !tail.is_empty()),
+    };
+    let devices = link::discover(
+        Layout::OfflineCaptureCandidate,
+        major,
+        frame(0),
+        frame(1),
+        frame(2),
+    )?;
+    let devices: Vec<_> = devices.into_iter().map(|device| serde_json::json!({
+        "channel": device.channel, "port": device.port, "device_type": device.type_id,
+        "model_id": device.model_id, "name": device.name, "led_count": device.led_count,
+        "fan_rpm": device.fan_rpm, "pump_rpm": device.pump_rpm, "coolant_tenths_c": device.coolant_tenths_c,
+    })).collect();
+    println!(
+        "{}",
+        serde_json::json!({
+            "data_origin": "user_supplied_offline_reports", "qualification": "upstream_candidate",
+            "live": false, "firmware_major": major, "devices": devices
+        })
+    );
     Ok(())
 }
 
