@@ -239,6 +239,7 @@ struct Pending<'a> {
     state: Box<Overlapped>,
     inflight: bool,
     tracked: bool,
+    completed_bytes: Option<usize>,
 }
 
 impl Completion for Pending<'_> {
@@ -253,6 +254,7 @@ impl Completion for Pending<'_> {
                 if unsafe { GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 0) } != 0
                 {
                     self.inflight = false;
+                    self.completed_bytes = Some(count as usize);
                     return Ok(State::Complete(count as usize));
                 }
                 let error = io::Error::last_os_error();
@@ -279,7 +281,9 @@ impl Completion for Pending<'_> {
                 if self.tracked {
                     TRACKER.draining();
                 }
-                GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 1);
+                if GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 1) != 0 {
+                    self.completed_bytes = Some(count as usize);
+                }
             }
             self.inflight = false;
         }
@@ -308,6 +312,7 @@ fn transfer(
     write: bool,
     deadline: Instant,
     cancel: &AtomicBool,
+    evidence: &mut ExperimentEvidence,
 ) -> Result<(), Error> {
     check(deadline, cancel)?;
     // SAFETY: Null security and an unnamed manual-reset event are supported.
@@ -320,6 +325,7 @@ fn transfer(
         event: Handle(event),
         inflight: false,
         tracked: true,
+        completed_bytes: None,
         state: Box::new(Overlapped {
             internal: 0,
             internal_high: 0,
@@ -331,6 +337,7 @@ fn transfer(
     // SAFETY: The stack buffer is borrowed for the complete transfer and the
     // stable OVERLAPPED allocation is drained before the borrow ends.
     if write {
+        evidence.output_buffer_bytes = buffer.len();
         TRANSMISSION.store(1, Ordering::Release);
     }
     let ok = unsafe {
@@ -359,11 +366,20 @@ fn transfer(
         }
     }
     operation.inflight = true;
-    if finish(&mut operation, deadline, cancel)? != LENGTH {
-        return Err(Error::PartialTransfer);
-    }
+    let result = finish(&mut operation, deadline, cancel);
+    let completed_bytes = operation.completed_bytes;
+    drop(operation);
     if write {
-        TRANSMISSION.store(2, Ordering::Release);
+        evidence.transmitted_bytes = completed_bytes;
+        if let Some(count) = completed_bytes {
+            TRANSMISSION.store(if count == LENGTH { 2 } else { 3 }, Ordering::Release);
+        }
+    } else if let Some(count) = completed_bytes {
+        evidence.record_input(&buffer[..count.min(buffer.len())]);
+        evidence.received_bytes = Some(count);
+    }
+    if result? != LENGTH {
+        return Err(Error::PartialTransfer);
     }
     Ok(())
 }
@@ -372,6 +388,7 @@ pub(super) fn exchange(
     deadline: Instant,
     cancel: &AtomicBool,
     approved_path: &[u16],
+    evidence: &mut ExperimentEvidence,
 ) -> Result<[u8; LENGTH - 1], Error> {
     ledger::require_clear()?;
     let path = crate::setup::mouse_path()?;
@@ -396,8 +413,8 @@ pub(super) fn exchange(
         return Err(classify(io::Error::last_os_error()));
     }
     let file = Handle(raw);
-    let evidence = descriptor(&file)?;
-    if !evidence.supports_fixed_framing() {
+    let descriptor = descriptor(&file)?;
+    if !descriptor.supports_fixed_framing() {
         return Err(Error::DescriptorMismatch);
     }
     if crate::setup::mouse_path()? != path {
@@ -406,10 +423,11 @@ pub(super) fn exchange(
     TRACKER.active()?;
     let mut output = [0; LENGTH];
     output[..REQUEST_PREFIX.len()].copy_from_slice(&REQUEST_PREFIX);
+    check(deadline, cancel)?;
     ledger::reserve_active()?;
-    transfer(&file, &mut output, true, deadline, cancel)?;
+    transfer(&file, &mut output, true, deadline, cancel, evidence)?;
     let mut input = [0; LENGTH];
-    transfer(&file, &mut input, false, deadline, cancel)?;
+    transfer(&file, &mut input, false, deadline, cancel, evidence)?;
     normalize(&input)
 }
 
@@ -485,6 +503,7 @@ mod tests {
             }),
             inflight: false,
             tracked: false,
+            completed_bytes: None,
         };
         // SAFETY: The peer connected before this call; the records and test buffer remain live.
         assert_eq!(

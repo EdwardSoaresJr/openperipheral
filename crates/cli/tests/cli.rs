@@ -5,6 +5,24 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_openperipheral"))
 }
 
+#[cfg(windows)]
+#[test]
+fn firmware_command_is_gated_before_enumeration() {
+    let output = cli()
+        .env("GITHUB_ACTIONS", "true")
+        .args(["bench", "firmware"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let expected = if cfg!(feature = "mouse-firmware-experiment") {
+        "disabled on hosted CI"
+    } else {
+        "gated in the default build"
+    };
+    assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+}
+
 #[test]
 fn simulation_is_labeled() {
     let output = cli().arg("simulate").output().unwrap();

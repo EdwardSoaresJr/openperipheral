@@ -1,5 +1,7 @@
 # DARK CORE physical checkpoint
 
+Later owner-observed descriptor results and the separately gated experiment procedure are recorded in [native descriptor qualification](dark-core-native-qualification.md).
+
 The owner reported firmware **5.0.41** and has only the primary Windows computer available. Passive Windows inventory returned ten rows for the wired `1B1C:1B80` device and one candidate collection at interface 1, `FF42:0001`, with no separate collection suffix. Process detection saw no known controller in the available process view. This is advisory and does not establish ownership. iCUE and cooling were left in place.
 
 The owner separately approved one shared, zero-desired-access descriptor-only attempt with alternate input ready. The attempt returned `Contended` before capability results. That build mapped several ownership errors to the same result. A later OS mutex creation check succeeded without a hardware open. The original error cannot yet be attributed to the mutex or the selected collection open. No descriptor lengths or report IDs were obtained. There was no retry and no output or feature report was sent. The updated adapter reports mutex creation failures separately from descriptor open failures and retains the Windows error code.
