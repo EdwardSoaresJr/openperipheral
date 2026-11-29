@@ -55,7 +55,15 @@ jobs:
       - name: Unit, integration, protocol and simulation tests
         run: cargo test --workspace --locked --offline
       - name: Build release executable offline
-        run: cargo build --release --locked --offline --workspace
+        run: cargo build --release --locked --offline --workspace --no-default-features
+      - name: Verify packaged CLI cannot enter the firmware path
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = & ./target/release/openperipheral.exe bench firmware 2>&1
+          if ($LASTEXITCODE -eq 0 -or ($output -join ' ') -notmatch 'gated in the default build') {
+            throw 'The release CLI did not reject the firmware path at its default gate.'
+          }
       - name: Verify release with outbound network blocked
         shell: pwsh
         run: |
@@ -119,6 +127,20 @@ jobs:
             THIRD_PARTY.md
             docs/desktop-windows.md
             docs/preview-v0.1.0-alpha.1.md
+      - name: Build and test all features without hardware transmission
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/openperipheral-all-features
+        run: |
+          $version = rustc -vV
+          if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch 'host: x86_64-pc-windows-msvc') {
+            throw 'Expected Windows x64 MSVC.'
+          }
+          cargo build --workspace --all-features --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --all-features --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - name: Verify a vendored source rebuild with an empty Cargo cache
         shell: pwsh
         run: |

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! One isolated firmware request. This gate provides no way to issue approval.
+//! One isolated firmware request behind an opt-in experiment build.
 use openperipheral_core::{
     Firmware, HidIdentity, UsbId,
     inventory::{Entry, Kind},
@@ -64,20 +64,43 @@ impl DescriptorEvidence {
     pub fn supports_fixed_framing(&self) -> bool {
         usize::from(self.input_bytes) == LENGTH
             && usize::from(self.output_bytes) == LENGTH
+            && self.feature_bytes == 0
             && self.input_report_ids.as_deref() == Some(&[0])
             && self.output_report_ids.as_deref() == Some(&[0])
     }
 }
 
 pub const PREPARE_CONFIRMATION: &str = "PREPARE ONE DARK CORE FIRMWARE GRANT";
+pub const QUALIFIED_MOUSE_BASELINE: Firmware = Firmware {
+    major: 5,
+    minor: 0,
+    build: 41,
+};
+pub const EXECUTE_CONFIRMATION: &str = "AUTHORIZE ONE DARK CORE FIRMWARE QUERY";
 pub const RECOVERY_CONFIRMATION: &str = "CLEAR DARK CORE INTERRUPTED OPERATION";
 
-/// Sealed review grant. The preview exports no way to turn it into an executable grant.
+/// Sealed review grant. Only the experiment build can consume it for one exchange.
 pub struct PreparedGrant(PhysicalApproval);
 
 impl PreparedGrant {
     pub fn check(&self, session: std::num::NonZeroU64) -> Result<(), Error> {
         self.0.check(session, Instant::now())
+    }
+
+    #[cfg(all(windows, feature = "mouse-firmware-experiment"))]
+    pub fn execute(
+        self,
+        session: std::num::NonZeroU64,
+        confirmation: &str,
+    ) -> Result<CandidateReply, Error> {
+        if confirmation != EXECUTE_CONFIRMATION
+            || self.0.qualified_firmware != QUALIFIED_MOUSE_BASELINE
+            || cfg!(test)
+            || std::env::var_os("GITHUB_ACTIONS").is_some()
+        {
+            return Err(Error::InvalidApproval);
+        }
+        exchange_firmware_candidate(self.0, session, &AtomicBool::new(false))
     }
 }
 
@@ -337,8 +360,7 @@ fn finish(
     result
 }
 
-/// One candidate exchange. The native operation remains inaccessible until approval
-/// issuance is implemented in a separately reviewed change.
+/// One candidate exchange with a consumed, operation-specific approval.
 #[cfg(windows)]
 pub fn exchange_firmware_candidate(
     approval: PhysicalApproval,
@@ -415,6 +437,41 @@ mod native;
 mod tests {
     use super::*;
     use openperipheral_core::UsbId;
+
+    #[cfg(all(windows, feature = "mouse-firmware-experiment"))]
+    #[test]
+    fn executable_grant_rejects_wrong_phrase_or_firmware_before_io() {
+        let session = std::num::NonZeroU64::MIN;
+        let grant = |baseline| {
+            prepare_firmware_grant(
+                DescriptorEvidence {
+                    input_bytes: 65,
+                    output_bytes: 65,
+                    feature_bytes: 0,
+                    input_report_ids: Some(vec![0]),
+                    output_report_ids: Some(vec![0]),
+                    isolated_collection: Some(vec![65, 0]),
+                },
+                baseline,
+                session,
+                PREPARE_CONFIRMATION,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            grant(QUALIFIED_MOUSE_BASELINE).execute(session, PREPARE_CONFIRMATION),
+            Err(Error::InvalidApproval)
+        ));
+        assert!(matches!(
+            grant(Firmware {
+                major: 5,
+                minor: 0,
+                build: 42
+            })
+            .execute(session, EXECUTE_CONFIRMATION),
+            Err(Error::InvalidApproval)
+        ));
+    }
 
     #[test]
     fn unknown_report_ids_do_not_qualify_even_with_expected_lengths() {

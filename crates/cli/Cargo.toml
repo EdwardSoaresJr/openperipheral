@@ -10,6 +10,9 @@ openperipheral-corsair.workspace = true
 openperipheral-windows.workspace = true
 serde_json.workspace = true
 
+[features]
+mouse-firmware-experiment = ["openperipheral-windows/mouse-firmware-experiment"]
+
 [[bin]]
 name = "openperipheral"
 path = "src/main.rs"

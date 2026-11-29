@@ -7,6 +7,22 @@ use std::{
 };
 
 pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
+    if action == "firmware" {
+        if !cfg!(feature = "mouse-firmware-experiment") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Firmware transmission is gated in the default build.",
+            )
+            .into());
+        }
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Firmware transmission is disabled on hosted CI.",
+            )
+            .into());
+        }
+    }
     if action == "recover" {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(io::Error::new(
@@ -89,16 +105,27 @@ pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
     );
     match action {
         "guide" => Ok(()),
-        "firmware" => Err(io::Error::new(io::ErrorKind::PermissionDenied,
-            "Firmware transmission is gated. Complete descriptor review and obtain separate operation approval.").into()),
-        "descriptor" => descriptor(candidates, false, false),
-        "descriptor-primary" => descriptor(candidates, true, false),
-        "prepare" => descriptor(candidates, false, true),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Use bench guide, descriptor, descriptor-primary, prepare, recover, or firmware.").into()),
+        #[cfg(feature = "mouse-firmware-experiment")]
+        "firmware" => descriptor(candidates, false, true, true),
+        #[cfg(not(feature = "mouse-firmware-experiment"))]
+        "firmware" => Err(mouse::Error::InvalidApproval.into()),
+        "descriptor" => descriptor(candidates, false, false, false),
+        "descriptor-primary" => descriptor(candidates, true, false, false),
+        "prepare" => descriptor(candidates, false, true, false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Use bench guide, descriptor, descriptor-primary, prepare, recover, or firmware.",
+        )
+        .into()),
     }
 }
 
-fn descriptor(candidates: usize, shared: bool, prepare: bool) -> Result<(), Box<dyn Error>> {
+fn descriptor(
+    candidates: usize,
+    shared: bool,
+    prepare: bool,
+    execute: bool,
+) -> Result<(), Box<dyn Error>> {
     if candidates != 1 || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -111,6 +138,9 @@ fn descriptor(candidates: usize, shared: bool, prepare: bool) -> Result<(), Box<
     let mut firmware = String::new();
     io::stdin().read_line(&mut firmware)?;
     let firmware = firmware.trim();
+    if execute && firmware != "5.0.41" {
+        return Err(mouse::Error::InvalidApproval.into());
+    }
     if firmware.is_empty() || firmware.len() > 64 || firmware.chars().any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -167,7 +197,7 @@ fn descriptor(candidates: usize, shared: bool, prepare: bool) -> Result<(), Box<
             build: build.parse()?,
         };
         println!(
-            "Prepared operation: one 65-byte fixed firmware request and one candidate reply, two-second deadline. Transmission stays disabled."
+            "Prepared operation: one 65-byte fixed firmware request and one candidate reply, two-second deadline."
         );
         print!(
             "Type {} to prepare the sealed review grant: ",
@@ -181,6 +211,39 @@ fn descriptor(candidates: usize, shared: bool, prepare: bool) -> Result<(), Box<
         let grant =
             mouse::prepare_firmware_grant(evidence, baseline, session, confirmation.trim())?;
         grant.check(session)?;
+        #[cfg(feature = "mouse-firmware-experiment")]
+        if execute {
+            println!(
+                "Proceed only with separate owner approval for this run, alternate input ready, and mouse isolation established while cooling remains active."
+            );
+            println!(
+                "A failed exclusive open, ledger check, or descriptor comparison stops the attempt."
+            );
+            print!(
+                "Type {} to authorize one output report: ",
+                mouse::EXECUTE_CONFIRMATION
+            );
+            io::stdout().flush()?;
+            confirmation.clear();
+            io::stdin().read_line(&mut confirmation)?;
+            let result = grant.execute(session, confirmation.trim());
+            println!("Output transfer state: {}.", mouse::transmission().label());
+            if mouse::session_phase() == mouse::Phase::Quarantined {
+                println!(
+                    "Waiting for terminal completion and handle release. Do not retry or clear the ledger."
+                );
+                while mouse::session_phase() == mouse::Phase::Quarantined {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            let reply = result?;
+            println!(
+                "Uncorrelated candidate version: {}; matches vendor baseline: {}.",
+                reply.candidate_version(),
+                reply.matches_baseline()
+            );
+            return Ok(());
+        }
         println!(
             "Sealed review grant checked. Governed by this process and a 30-second expiry. It cannot transmit."
         );
