@@ -14,6 +14,10 @@ use std::{
 };
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    run_monitored(|| Ok(()))
+}
+
+pub fn run_monitored(mut monitor: impl FnMut() -> io::Result<()>) -> Result<(), Box<dyn Error>> {
     if std::env::var_os("GITHUB_ACTIONS").is_some() || !io::stdin().is_terminal() {
         return Err(io::Error::other(
             "Physical LINK diagnostic requires an authorized native console",
@@ -26,8 +30,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let (version, devices) = openperipheral_windows::link::with_link_collection(|collection| {
         let mut request = [0; 513];
         request[..5].copy_from_slice(&[0, 0, 1, 2, 0x13]);
-        let mut exchange =
-            |packet: &[u8; 513], budget| collection.exchange(packet, budget, console.signal());
+        let mut exchange = |packet: &[u8; 513], budget: Duration| {
+            monitor()?;
+            collection.exchange(
+                packet,
+                budget.min(deadline.saturating_duration_since(Instant::now())),
+                console.signal(),
+            )
+        };
         let reply = exchange(&request, deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| {
                 io::Error::new(error.kind(), format!("LINK firmware query: {error}"))

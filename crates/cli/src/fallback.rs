@@ -160,7 +160,7 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         [operation] if operation == "check" => (None, None),
         [operation, path] if operation == "check" => (Some(Path::new(path)), None),
         [operation, ceiling, rise, confirmation, rest @ ..]
-            if operation == "approved"
+            if (operation == "approved" || operation == "diagnostic-approved")
                 && confirmation == "saved-profiles-and-independent-cooling-confirmed"
                 && rest.len() <= 1 =>
         {
@@ -173,7 +173,19 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             {
                 return Err(io::Error::other("Supply agreed positive thermal limits").into());
             }
-            (rest.first().map(Path::new), Some((ceiling, rise)))
+            let diagnostic = operation == "diagnostic-approved";
+            if std::env::var_os("GITHUB_ACTIONS").is_some()
+                || (diagnostic && !cfg!(feature = "link-diagnostic"))
+            {
+                return Err(io::Error::other(
+                    "The supervised LINK diagnostic requires a native opt-in build",
+                )
+                .into());
+            }
+            (
+                rest.first().map(Path::new),
+                Some((ceiling, rise, diagnostic)),
+            )
         }
         _ => return Err(io::Error::other("Use link fallback check [sensor.csv]").into()),
     };
@@ -202,7 +214,7 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 fn observe(
     directory: &Path,
     csv: Option<&Path>,
-    limits: Option<(f64, f64)>,
+    limits: Option<(f64, f64, bool)>,
 ) -> Result<(), Box<dyn Error>> {
     let first = sample(csv)?;
     record(directory, "baseline", first.clone())?;
@@ -212,7 +224,7 @@ fn observe(
     if next["sample_tick_ms"].as_u64() <= first["sample_tick_ms"].as_u64() {
         return Err(io::Error::other("Independent readings are not updating").into());
     }
-    let Some((ceiling, rise)) = limits else {
+    let Some((ceiling, rise, diagnostic)) = limits else {
         println!("Independent CPU updates verified. iCUE was left running.");
         return Ok(());
     };
@@ -241,6 +253,26 @@ fn observe(
     }
     let observation = (|| -> Result<(), Box<dyn Error>> {
         icue("close")?;
+        #[cfg(feature = "link-diagnostic")]
+        if diagnostic {
+            let mut last_read: Option<Instant> = None;
+            return crate::link_diagnostic::run_monitored(|| {
+                if last_read.is_some_and(|read| read.elapsed() < Duration::from_secs(1)) {
+                    return Ok(());
+                }
+                let current = sample(csv).map_err(|error| io::Error::other(error.to_string()))?;
+                record(directory, "diagnostic_observation", current.clone())?;
+                let temperature = current["celsius"]
+                    .as_f64()
+                    .ok_or_else(|| io::Error::other("Missing CPU value"))?;
+                if temperature >= ceiling || temperature - baseline >= rise {
+                    return Err(io::Error::other("Independent CPU limit crossed"));
+                }
+                last_read = Some(Instant::now());
+                Ok(())
+            });
+        }
+        let _ = diagnostic;
         let mut last_tick = before["sample_tick_ms"].as_u64();
         for _ in 0..4 {
             sleep(Duration::from_secs(2));
