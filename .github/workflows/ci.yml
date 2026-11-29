@@ -17,7 +17,8 @@ jobs:
       - name: Test inventory parsing and SetupAPI enumeration
         shell: powershell
         run: |
-          ./tests/Test-Inventory.ps1 6>$null
+          $null = & powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./tests/Test-Inventory.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           'Windows C# compilation, OS enumeration, parser unit fixtures, sanitized export, filtering and overwrite protection passed.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify Gate A license inventory
         shell: powershell
