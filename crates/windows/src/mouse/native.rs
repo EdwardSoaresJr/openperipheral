@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use std::{
+    ffi::c_void,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+};
+
+type Raw = *mut c_void;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: [u32; 2],
+    event: Raw,
+}
+
+#[repr(C)]
+struct Attributes {
+    size: u32,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct Caps {
+    usage: u16,
+    page: u16,
+    input: u16,
+    output: u16,
+    feature: u16,
+    reserved: [u16; 17],
+    counts: [u16; 10],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: Raw,
+        disposition: u32,
+        flags: u32,
+        template: Raw,
+    ) -> Raw;
+    fn CloseHandle(handle: Raw) -> i32;
+    fn CreateEventW(security: Raw, manual_reset: i32, initial: i32, name: *const u16) -> Raw;
+    fn ReadFile(
+        file: Raw,
+        buffer: *mut u8,
+        size: u32,
+        count: *mut u32,
+        state: *mut Overlapped,
+    ) -> i32;
+    fn WriteFile(
+        file: Raw,
+        buffer: *const u8,
+        size: u32,
+        count: *mut u32,
+        state: *mut Overlapped,
+    ) -> i32;
+    fn WaitForSingleObject(object: Raw, millis: u32) -> u32;
+    fn CancelIoEx(file: Raw, state: *mut Overlapped) -> i32;
+    fn GetOverlappedResult(file: Raw, state: *mut Overlapped, count: *mut u32, wait: i32) -> i32;
+}
+#[link(name = "hid")]
+unsafe extern "system" {
+    fn HidD_GetAttributes(file: Raw, attrs: *mut Attributes) -> u8;
+    fn HidD_GetPreparsedData(file: Raw, ptr: *mut Raw) -> u8;
+    fn HidD_FreePreparsedData(ptr: Raw) -> u8;
+    fn HidP_GetCaps(ptr: Raw, caps: *mut Caps) -> i32;
+}
+
+struct Handle(Raw);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: The guard owns a live Windows file or event handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct Preparsed(Raw);
+impl Drop for Preparsed {
+    fn drop(&mut self) {
+        // SAFETY: Only successfully acquired HID preparsed data is wrapped.
+        unsafe { HidD_FreePreparsedData(self.0) };
+    }
+}
+
+fn classify(error: io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(5 | 32 | 33) => Error::Contended,
+        Some(2 | 6 | 21 | 1167) => Error::Disconnected,
+        Some(995) => Error::Cancelled,
+        _ => Error::Os(error),
+    }
+}
+
+fn descriptor(file: &Handle) -> Result<(), Error> {
+    let mut attrs = Attributes {
+        size: size_of::<Attributes>() as u32,
+        vendor: 0,
+        product: 0,
+        version: 0,
+    };
+    // SAFETY: The file handle and sized attributes record are valid.
+    if unsafe { HidD_GetAttributes(file.0, &mut attrs) } == 0
+        || (attrs.vendor, attrs.product) != (0x1b1c, 0x1b80)
+    {
+        return Err(Error::DescriptorMismatch);
+    }
+    let mut raw = null_mut();
+    // SAFETY: The open collection handle and preparsed output pointer are valid.
+    if unsafe { HidD_GetPreparsedData(file.0, &mut raw) } == 0 || raw.is_null() {
+        return Err(Error::DescriptorMismatch);
+    }
+    let data = Preparsed(raw);
+    // SAFETY: The C struct contains only integers and may be zeroed.
+    let mut caps: Caps = unsafe { zeroed() };
+    // SAFETY: The preparsed record and correctly sized HIDP_CAPS are valid.
+    let status = unsafe { HidP_GetCaps(data.0, &mut caps) };
+    if status != 0x0011_0000
+        || (caps.page, caps.usage) != (0xff42, 1)
+        || usize::from(caps.input) != LENGTH
+        || usize::from(caps.output) != LENGTH
+    {
+        return Err(Error::DescriptorMismatch);
+    }
+    Ok(())
+}
+
+struct Pending<'a> {
+    file: &'a Handle,
+    event: Handle,
+    state: Box<Overlapped>,
+    inflight: bool,
+}
+
+impl Completion for Pending<'_> {
+    fn poll(&mut self, budget: Duration) -> Result<State, Error> {
+        let millis = budget.as_millis() as u32;
+        // SAFETY: The manual-reset event is live until the operation drains.
+        match unsafe { WaitForSingleObject(self.event.0, millis) } {
+            258 => Ok(State::Pending),
+            0 => {
+                let mut count = 0;
+                // SAFETY: The pinned state belongs to this handle and remains valid.
+                if unsafe { GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 0) } != 0
+                {
+                    self.inflight = false;
+                    return Ok(State::Complete(count as usize));
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(996) {
+                    return Ok(State::Pending);
+                }
+                Err(classify(error))
+            }
+            _ => Err(classify(io::Error::last_os_error())),
+        }
+    }
+
+    fn cancel_and_drain(&mut self) {
+        if self.inflight {
+            let mut count = 0;
+            // SAFETY: CancelIoEx is scoped to this exact OVERLAPPED. Even if completion
+            // races cancellation, GetOverlappedResult waits for terminal completion
+            // before the worker releases the buffer, event or collection handle.
+            unsafe {
+                CancelIoEx(self.file.0, &mut *self.state);
+                GetOverlappedResult(self.file.0, &mut *self.state, &mut count, 1);
+            }
+            self.inflight = false;
+        }
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.cancel_and_drain();
+    }
+}
+
+fn check(deadline: Instant, cancel: &AtomicBool) -> Result<(), Error> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Deadline);
+    }
+    Ok(())
+}
+
+fn transfer(
+    file: &Handle,
+    buffer: &mut [u8; LENGTH],
+    write: bool,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
+    check(deadline, cancel)?;
+    // SAFETY: Null security and an unnamed manual-reset event are supported.
+    let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+    if event.is_null() {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    let mut operation = Pending {
+        file,
+        event: Handle(event),
+        inflight: false,
+        state: Box::new(Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: [0; 2],
+            event,
+        }),
+    };
+    check(deadline, cancel)?;
+    // SAFETY: The stack buffer is borrowed for the complete transfer and the
+    // stable OVERLAPPED allocation is drained before the borrow ends.
+    let ok = unsafe {
+        if write {
+            WriteFile(
+                file.0,
+                buffer.as_ptr(),
+                LENGTH as u32,
+                null_mut(),
+                &mut *operation.state,
+            )
+        } else {
+            ReadFile(
+                file.0,
+                buffer.as_mut_ptr(),
+                LENGTH as u32,
+                null_mut(),
+                &mut *operation.state,
+            )
+        }
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(997) {
+            return Err(classify(error));
+        }
+    }
+    operation.inflight = true;
+    if finish(&mut operation, deadline, cancel)? != LENGTH {
+        return Err(Error::PartialTransfer);
+    }
+    Ok(())
+}
+
+pub(super) fn exchange(deadline: Instant, cancel: &AtomicBool) -> Result<[u8; LENGTH - 1], Error> {
+    let path = crate::setup::mouse_path()?;
+    check(deadline, cancel)?;
+    // SAFETY: The discovered path is NUL-terminated. Open one collection with no
+    // sharing and overlapped I/O. Sharing failures are terminal for this attempt.
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0xc000_0000,
+            0,
+            null_mut(),
+            3,
+            0x4000_0000,
+            null_mut(),
+        )
+    };
+    if raw as isize == -1 {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    let file = Handle(raw);
+    descriptor(&file)?;
+    if crate::setup::mouse_path()? != path {
+        return Err(Error::Disconnected);
+    }
+    let mut output = [0; LENGTH];
+    output[..REQUEST_PREFIX.len()].copy_from_slice(&REQUEST_PREFIX);
+    transfer(&file, &mut output, true, deadline, cancel)?;
+    let mut input = [0; LENGTH];
+    transfer(&file, &mut input, false, deadline, cancel)?;
+    normalize(&input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_size: u32,
+            in_size: u32,
+            timeout: u32,
+            security: Raw,
+        ) -> Raw;
+        fn ConnectNamedPipe(pipe: Raw, state: *mut Overlapped) -> i32;
+    }
+
+    #[test]
+    fn kernel_cancellation_drains_pending_read_on_injected_pipe() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name: Vec<u16> = format!(
+            r"\\.\pipe\openperipheral-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        // SAFETY: The test supplies a valid local pipe name and requests an overlapped inbound server.
+        let server =
+            unsafe { CreateNamedPipeW(name.as_ptr(), 0x4000_0001, 0, 1, 0, 4096, 0, null_mut()) };
+        assert_ne!(server as isize, -1, "{}", io::Error::last_os_error());
+        let server = Handle(server);
+        // SAFETY: This opens the injected test pipe, never a HID path.
+        let peer =
+            unsafe { CreateFileW(name.as_ptr(), 0x4000_0000, 0, null_mut(), 3, 0, null_mut()) };
+        assert_ne!(peer as isize, -1, "{}", io::Error::last_os_error());
+        let _peer = Handle(peer);
+        // SAFETY: A private manual-reset event backs the overlapped record.
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+        assert!(!event.is_null());
+        let mut buffer = [0; LENGTH];
+        let mut pending = Pending {
+            file: &server,
+            event: Handle(event),
+            state: Box::new(Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: [0; 2],
+                event,
+            }),
+            inflight: false,
+        };
+        // SAFETY: The peer connected before this call; the records and test buffer remain live.
+        assert_eq!(
+            unsafe { ConnectNamedPipe(server.0, &mut *pending.state) },
+            0
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(535));
+        // SAFETY: The pending operation is drained before the buffer is released.
+        let rc = unsafe {
+            ReadFile(
+                server.0,
+                buffer.as_mut_ptr(),
+                LENGTH as u32,
+                null_mut(),
+                &mut *pending.state,
+            )
+        };
+        let error = io::Error::last_os_error();
+        pending.inflight = rc != 0 || error.raw_os_error() == Some(997);
+        assert_eq!(rc, 0);
+        assert_eq!(error.raw_os_error(), Some(997));
+        assert!(matches!(
+            finish(
+                &mut pending,
+                Instant::now() + Duration::from_secs(1),
+                &AtomicBool::new(true)
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(!pending.inflight);
+        let mut count = 0;
+        // SAFETY: The drained result is still readable through the live test pipe and record.
+        assert_eq!(
+            unsafe { GetOverlappedResult(server.0, &mut *pending.state, &mut count, 0) },
+            0
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(995));
+    }
+}

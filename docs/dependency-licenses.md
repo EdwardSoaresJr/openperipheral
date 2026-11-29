@@ -28,6 +28,8 @@ The locked Rust crate inventory below records published license declarations. Pr
 
 Future crates, build scripts, drivers, SDKs, installers and webview dependencies require review when introduced. Update the locked inventory and corresponding notices for each addition.
 
+Gate C uses the host's SetupAPI, HID and Kernel32 system libraries, adds no third-party crate, and keeps the exact locked upstream crate set. The vendored source bundle retains each crate's original notices and Cargo checksums. See [offline distribution](development-windows.md#offline-distribution).
+
 ## Pinned upstream evidence and reuse
 
 The [upstream audit](upstream.md) identifies audited snapshots and links their license evidence. Those repositories serve as protocol research sources. Gate A contains no source imports. An independently written protocol description should identify the original observation and source. Adapted expressive text or source requires a separate license analysis and provenance record.
