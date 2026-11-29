@@ -506,7 +506,7 @@ fn wait_for_terminal<T>(
 }
 
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 
 #[cfg(test)]
 mod tests {

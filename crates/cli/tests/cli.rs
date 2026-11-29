@@ -61,6 +61,20 @@ fn firmware_command_is_gated_before_enumeration() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn hosted_link_diagnostic_cannot_open_the_collection() {
+    let output = cli()
+        .env("GITHUB_ACTIONS", "true")
+        .args(["link", "diagnostic-approved"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    #[cfg(feature = "link-diagnostic")]
+    assert!(String::from_utf8_lossy(&output.stderr).contains("authorized native console"));
+}
+
 #[test]
 fn simulation_is_labeled() {
     let output = cli().arg("simulate").output().unwrap();

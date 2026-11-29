@@ -74,6 +74,8 @@ pub enum Layout {
     SyntheticUpstream,
     /// User-supplied offline capture interpreted with unverified upstream framing.
     OfflineCaptureCandidate,
+    /// Native LINK transport using the pinned upstream layout, pending physical qualification.
+    NativeLinkCandidate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +97,9 @@ impl std::error::Error for Error {}
 fn qualified(layout: Layout) -> Result<(), Error> {
     match layout {
         Layout::Unqualified => Err(Error::UnknownFirmware),
-        Layout::SyntheticUpstream | Layout::OfflineCaptureCandidate => Ok(()),
+        Layout::SyntheticUpstream
+        | Layout::OfflineCaptureCandidate
+        | Layout::NativeLinkCandidate => Ok(()),
     }
 }
 

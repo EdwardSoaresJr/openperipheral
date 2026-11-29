@@ -24,6 +24,17 @@ pub struct Snapshot {
     pub simulated_components: Vec<Component>,
     #[serde(default)]
     pub link_devices: Vec<LinkDevice>,
+    #[serde(default)]
+    pub independent_cpu_celsius: Option<f32>,
+    #[serde(default)]
+    pub physical_link: Option<PhysicalLink>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PhysicalLink {
+    pub collected_unix_s: u64,
+    pub firmware: String,
+    pub devices: Vec<LinkDevice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +139,11 @@ fn decode(bytes: &[u8], simulation: bool) -> Result<Snapshot, Error> {
         || value.inventory_available != value.inventory.is_some()
         || (!simulation
             && (!value.simulated_components.is_empty() || !value.link_devices.is_empty()))
+        || (simulation
+            && (value.independent_cpu_celsius.is_some() || value.physical_link.is_some()))
+        || value
+            .independent_cpu_celsius
+            .is_some_and(|value| !(0.0..=110.0).contains(&value))
     {
         return Err(Error::Invalid);
     }

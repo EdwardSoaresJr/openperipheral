@@ -12,6 +12,7 @@ serde_json.workspace = true
 
 [features]
 mouse-firmware-experiment = ["openperipheral-windows/mouse-firmware-experiment"]
+link-diagnostic = ["openperipheral-windows/link-diagnostic"]
 
 [[bin]]
 name = "openperipheral"

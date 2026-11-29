@@ -9,6 +9,7 @@ openperipheral-core.workspace = true
 
 [features]
 mouse-firmware-experiment = []
+link-diagnostic = []
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Devices_HumanInterfaceDevice", "Win32_Security", "Win32_System_Registry"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Devices_HumanInterfaceDevice", "Win32_Security", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_SystemInformation"] }
