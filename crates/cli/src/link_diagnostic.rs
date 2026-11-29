@@ -28,8 +28,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         request[..5].copy_from_slice(&[0, 0, 1, 2, 0x13]);
         let mut exchange =
             |packet: &[u8; 513], budget| collection.exchange(packet, budget, console.signal());
-        let reply = exchange(&request, deadline.saturating_duration_since(Instant::now()))?;
-        let version = firmware(layout, Family::Link, &reply).map_err(io::Error::other)?;
+        let reply = exchange(&request, deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("LINK firmware query: {error}"))
+            })?;
+        let version = firmware(layout, Family::Link, &reply)
+            .map_err(|error| io::Error::other(format!("LINK firmware reply: {error}")))?;
+        println!("LINK firmware candidate: {version}");
         let topology = link::read_endpoint(Endpoint::Topology, deadline, &mut exchange)?;
         let speed = link::read_endpoint(Endpoint::Speed, deadline, &mut exchange)?;
         let temperature = link::read_endpoint(Endpoint::Temperature, deadline, &mut exchange)?;

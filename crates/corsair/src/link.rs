@@ -13,7 +13,7 @@ use std::{
 
 /// LINK read selectors and wire framing adapted from OpenLinkHubWindows
 /// src/hub/transport.rs, itself ported from OpenLinkHub's lsh.go.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Endpoint {
     Topology,
     Speed,
@@ -82,44 +82,56 @@ pub fn read_endpoint(
     mut exchange: impl FnMut(&[u8; 513], Duration) -> io::Result<[u8; 512]>,
 ) -> io::Result<EndpointReply> {
     let (selector, kind) = endpoint.wire();
-    let mut transfer = |command: &[u8]| {
+    let mut transfer = |stage: &str, command: &[u8]| {
+        let annotate = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{endpoint:?} {stage}: {error}; endpoint state uncertain, restore iCUE after release"
+                ),
+            )
+        };
         let budget = deadline.saturating_duration_since(Instant::now());
         if budget.is_zero() {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
+            return Err(annotate(io::Error::from(io::ErrorKind::TimedOut)));
         }
         let mut output = [0; 513];
         output[2] = 1;
         output[3..3 + command.len()].copy_from_slice(command);
         output[3 + command.len()] = selector;
-        let reply = exchange(&output, budget)?;
+        let reply = exchange(&output, budget).map_err(annotate)?;
         if Instant::now() >= deadline {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
+            return Err(annotate(io::Error::from(io::ErrorKind::TimedOut)));
         }
         if reply[3] != 0 {
-            return Err(io::Error::new(
+            return Err(annotate(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("LINK status {}", reply[3]),
-            ));
+            )));
         }
         Ok(reply)
     };
-    transfer(&[0x05, 0x01, 0x01])?;
-    transfer(&[0x0d, 0x01])?;
-    let first = transfer(&[0x08, 0x01])?;
+    transfer("initial close", &[0x05, 0x01, 0x01])?;
+    transfer("open", &[0x0d, 0x01])?;
+    let first = transfer("read", &[0x08, 0x01])?;
     if first[4..6] != kind {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unexpected LINK reply type",
+            format!(
+                "{endpoint:?} read returned the wrong type; endpoint state uncertain, restore iCUE after release"
+            ),
         ));
     }
-    let continuation = transfer(&[0x08, 0x01])?;
+    let continuation = transfer("continuation", &[0x08, 0x01])?;
     if continuation[..4] != first[..4] || continuation == first {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unexpected LINK continuation",
+            format!(
+                "{endpoint:?} continuation did not match; endpoint state uncertain, restore iCUE after release"
+            ),
         ));
     }
-    transfer(&[0x05, 0x01, 0x01])?;
+    transfer("final close", &[0x05, 0x01, 0x01])?;
     Ok(EndpointReply {
         first,
         continuation,
@@ -285,6 +297,29 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn incomplete_endpoint_reports_stage_and_issues_no_recovery_command() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut calls = 0;
+        let error = read_endpoint(Endpoint::Temperature, deadline, |_, _| {
+            calls += 1;
+            if calls == 4 {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let mut reply = [0; 512];
+            if calls == 3 {
+                reply[4..6].copy_from_slice(&[0x10, 0]);
+            }
+            Ok(reply)
+        })
+        .err()
+        .expect("continuation should fail");
+        assert_eq!(calls, 4);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("Temperature continuation"));
+        assert!(error.to_string().contains("endpoint state uncertain"));
     }
 
     #[test]

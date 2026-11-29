@@ -89,6 +89,17 @@ fn sample(csv: Option<&Path>) -> Result<Value, Box<dyn Error>> {
     )
 }
 
+fn default_hwinfo_log() -> Option<PathBuf> {
+    let command = powershell("[Environment]::GetFolderPath('MyDocuments')").ok()?;
+    let output = String::from_utf8(output(command).ok()?).ok()?;
+    let documents = output.trim();
+    if documents.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(documents).join("OpenPeripheral-HWiNFO.csv");
+    path.is_file().then_some(path)
+}
+
 fn record(directory: &Path, stage: &str, data: Value) -> io::Result<()> {
     let mut log = OpenOptions::new()
         .append(true)
@@ -180,7 +191,8 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&directory)?;
     println!("Local diagnostic: {}", directory.display());
     record(&directory, "icue_cache_advisory", cached_profiles())?;
-    let result = observe(&directory, csv, limits);
+    let discovered_csv = csv.is_none().then(default_hwinfo_log).flatten();
+    let result = observe(&directory, csv.or(discovered_csv.as_deref()), limits);
     if let Err(error) = &result {
         record(&directory, "stopped", json!(error.to_string()))?;
     }
