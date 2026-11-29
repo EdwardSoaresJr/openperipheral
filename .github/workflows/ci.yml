@@ -59,9 +59,20 @@ jobs:
       - name: Verify packaged CLI cannot enter the firmware path
         shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $output = & ./target/release/openperipheral.exe bench firmware 2>&1
-          if ($LASTEXITCODE -eq 0 -or ($output -join ' ') -notmatch 'gated in the default build') {
+          $start = [System.Diagnostics.ProcessStartInfo]::new()
+          $start.FileName = (Resolve-Path ./target/release/openperipheral.exe).Path
+          $start.Arguments = 'bench firmware'
+          $start.UseShellExecute = $false
+          $start.RedirectStandardError = $true
+          $process = [System.Diagnostics.Process]::Start($start)
+          try {
+            $stderr = $process.StandardError.ReadToEnd()
+            $process.WaitForExit()
+            $exitCode = $process.ExitCode
+          } finally {
+            $process.Dispose()
+          }
+          if ($exitCode -eq 0 -or $stderr -notmatch 'gated in the default build') {
             throw 'The release CLI did not reject the firmware path at its default gate.'
           }
       - name: Verify release with outbound network blocked

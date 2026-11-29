@@ -15,7 +15,7 @@ cargo build --release --locked --offline -p openperipheral-cli --features mouse-
 .\target\release\openperipheral.exe bench guide
 ```
 
-In a separately approved elevated native PowerShell, initialize the machine-wide ledger only if absent and there is no unresolved prior operation. To inspect the existing record without modifying it, use:  
+In a separately approved elevated native PowerShell, initialize the machine-wide ledger only if absent and there is no unresolved prior operation. To inspect the existing record without modifying it, run the following command.
 
 ~~~powershell
 reg.exe query 'HKLM\SOFTWARE\OpenPeripheral\Bench' /v DarkCoreInterruptedOperationV1 /reg:64
