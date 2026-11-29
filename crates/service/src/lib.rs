@@ -57,6 +57,7 @@ struct CapabilityStatus {
     family: &'static str,
     candidate_hid_present: bool,
     evidence: &'static str,
+    qualification: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +68,7 @@ pub struct Status {
     capabilities: Vec<CapabilityStatus>,
     events: Vec<DiagnosticEvent>,
     hardware_session: &'static str,
+    transmission: &'static str,
     inventory: Option<serde_json::Value>,
     simulated_components: &'static [SimulatedComponent],
 }
@@ -147,6 +149,13 @@ impl<I: Inventory> Service<I> {
             .iter()
             .map(|device| {
                 let id = device.identity;
+                let detected = entries.iter().any(|entry| entry.id == Some(id.usb));
+                let candidate = entries.iter().any(|entry| {
+                    entry.kind == Kind::Hid
+                        && entry.id == Some(id.usb)
+                        && entry.interface == Some(id.interface)
+                        && entry.usage == Some((id.usage_page, id.usage_id))
+                });
                 CapabilityStatus {
                     family: device.name,
                     candidate_hid_present: entries.iter().any(|entry| {
@@ -156,6 +165,15 @@ impl<I: Inventory> Service<I> {
                             && entry.usage == Some((id.usage_page, id.usage_id))
                     }),
                     evidence,
+                    qualification: if mode == Mode::Simulation {
+                        "simulated"
+                    } else if candidate {
+                        "candidate"
+                    } else if detected {
+                        "detected"
+                    } else {
+                        "not_detected"
+                    },
                 }
             })
             .collect();
@@ -166,6 +184,7 @@ impl<I: Inventory> Service<I> {
             capabilities,
             events,
             hardware_session: openperipheral_windows::mouse::session_phase().label(),
+            transmission: openperipheral_windows::mouse::transmission().label(),
             inventory: result.as_ref().ok().map(|entries| {
                 serde_json::to_value(Report::new(entries, None))
                     .expect("inventory serializes to JSON")

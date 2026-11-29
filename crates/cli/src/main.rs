@@ -7,7 +7,10 @@ use openperipheral_corsair::{Channel, DEVICES, Family, Layout, Sensor, firmware,
 use openperipheral_windows::WindowsInventory;
 use std::{error::Error, io, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
 
-const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | simulate";
+#[cfg(windows)]
+mod bench;
+
+const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | simulate | bench [guide|descriptor|firmware]";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -24,6 +27,10 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
     let words: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     match words.as_slice() {
         [] | ["--help"] | ["-h"] => println!("{USAGE}"),
+        #[cfg(windows)]
+        ["bench"] => bench::run("guide")?,
+        #[cfg(windows)]
+        ["bench", action] => bench::run(action)?,
         ["--version"] => println!("openperipheral {}", env!("CARGO_PKG_VERSION")),
         ["devices", "list", rest @ ..] => devices(rest, None)?,
         ["devices", "export", _, rest @ ..] => devices(rest, Some(PathBuf::from(&args[2])))?,

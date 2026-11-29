@@ -118,6 +118,7 @@ jobs:
             LICENSE
             THIRD_PARTY.md
             docs/desktop-windows.md
+            docs/preview-v0.1.0-alpha.1.md
       - name: Verify a vendored source rebuild with an empty Cargo cache
         shell: pwsh
         run: |
