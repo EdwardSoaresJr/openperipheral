@@ -7,6 +7,28 @@ use std::{
 };
 
 pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
+    if action == "recover" {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Recovery requires an interactive elevated console.",
+            )
+            .into());
+        }
+        println!(
+            "Confirm the prior process has terminated or released its handles, the mouse works normally, and the owner authorizes recovery. This changes only the bench ledger."
+        );
+        print!(
+            "Type {} to clear or initialize the ledger: ",
+            mouse::RECOVERY_CONFIRMATION
+        );
+        io::stdout().flush()?;
+        let mut approval = String::new();
+        io::stdin().read_line(&mut approval)?;
+        mouse::confirm_recovery(approval.trim())?;
+        println!("Recovery clearance recorded. No hardware was opened.");
+        return Ok(());
+    }
     let entries = WindowsInventory.enumerate()?;
     let rows: Vec<_> = entries
         .iter()
@@ -69,12 +91,14 @@ pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
         "guide" => Ok(()),
         "firmware" => Err(io::Error::new(io::ErrorKind::PermissionDenied,
             "Firmware transmission is gated. Complete descriptor review and obtain separate operation approval.").into()),
-        "descriptor" => descriptor(candidates),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Use bench guide, bench descriptor, or bench firmware.").into()),
+        "descriptor" => descriptor(candidates, false, false),
+        "descriptor-primary" => descriptor(candidates, true, false),
+        "prepare" => descriptor(candidates, false, true),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Use bench guide, descriptor, descriptor-primary, prepare, recover, or firmware.").into()),
     }
 }
 
-fn descriptor(candidates: usize) -> Result<(), Box<dyn Error>> {
+fn descriptor(candidates: usize, shared: bool, prepare: bool) -> Result<(), Box<dyn Error>> {
     if candidates != 1 || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -94,14 +118,25 @@ fn descriptor(candidates: usize) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    println!(
-        "Confirm isolated bench, alternate input, and permission to open only the exact descriptor collection."
-    );
-    print!("Type {} to approve: ", mouse::DESCRIPTOR_CONFIRMATION);
+    let phrase = if shared {
+        println!(
+            "Confirm alternate input and a shared zero-access descriptor-only open on the primary PC. Keep iCUE and cooling running."
+        );
+        mouse::PRIMARY_DESCRIPTOR_CONFIRMATION
+    } else {
+        println!(
+            "Confirm isolated bench, alternate input, and permission to open only the exact descriptor collection."
+        );
+        mouse::DESCRIPTOR_CONFIRMATION
+    };
+    print!("Type {phrase} to approve: ");
     io::stdout().flush()?;
     let mut approval = String::new();
     io::stdin().read_line(&mut approval)?;
-    let evidence = mouse::inspect_descriptor(approval.trim())?;
+    if approval.trim() != phrase {
+        return Err(mouse::Error::InvalidApproval.into());
+    }
+    let evidence = mouse::inspect_descriptor(phrase)?;
     println!("DESCRIPTOR ONLY · vendor firmware baseline {firmware}");
     println!(
         "Windows caps (bytes including ID slot): in={} out={} feature={}",
@@ -114,5 +149,41 @@ fn descriptor(candidates: usize) -> Result<(), Box<dyn Error>> {
     println!(
         "Collection released. No output or feature report was sent. No active protocol capability was qualified."
     );
+    if prepare {
+        if !evidence.supports_fixed_framing() {
+            return Err(mouse::Error::DescriptorMismatch.into());
+        }
+        let parts: Vec<_> = firmware.split('.').collect();
+        let [major, minor, build] = parts.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected vendor firmware as major.minor.build.",
+            )
+            .into());
+        };
+        let baseline = openperipheral_core::Firmware {
+            major: major.parse()?,
+            minor: minor.parse()?,
+            build: build.parse()?,
+        };
+        println!(
+            "Prepared operation: one 65-byte fixed firmware request and one candidate reply, two-second deadline. Transmission stays disabled."
+        );
+        print!(
+            "Type {} to prepare the sealed review grant: ",
+            mouse::PREPARE_CONFIRMATION
+        );
+        io::stdout().flush()?;
+        let mut confirmation = String::new();
+        io::stdin().read_line(&mut confirmation)?;
+        let session =
+            std::num::NonZeroU64::new(u64::from(std::process::id())).expect("nonzero process ID");
+        let grant =
+            mouse::prepare_firmware_grant(evidence, baseline, session, confirmation.trim())?;
+        grant.check(session)?;
+        println!(
+            "Sealed review grant checked. Governed by this process and a 30-second expiry. It cannot transmit."
+        );
+    }
     Ok(())
 }

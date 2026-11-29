@@ -10,7 +10,7 @@ use std::{error::Error, io, path::PathBuf, sync::atomic::AtomicBool, time::Durat
 #[cfg(windows)]
 mod bench;
 
-const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | simulate | bench [guide|descriptor|firmware]";
+const USAGE: &str = "openperipheral --version | devices list [--vendor HEX] [--json] | devices export PATH [--vendor HEX] | doctor | protocols list | simulate | bench [guide|descriptor|descriptor-primary|prepare|recover|firmware]";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())

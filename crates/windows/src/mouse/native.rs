@@ -98,7 +98,7 @@ impl ProcessLease {
         // SAFETY: The name is terminated and default security is used. Denied access fails closed.
         let raw = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
         if raw.is_null() {
-            return Err(classify(io::Error::last_os_error()));
+            return Err(Error::ReservationUnavailable(io::Error::last_os_error()));
         }
         let guard = Handle(raw);
         // SAFETY: This worker owns the handle. Zero wait rejects a competing process promptly.
@@ -200,22 +200,36 @@ fn descriptor(file: &Handle) -> Result<DescriptorEvidence, Error> {
         feature_bytes: caps.feature,
         input_report_ids: report_ids(&data, HidP_Input, caps.counts[1], caps.counts[2]),
         output_report_ids: report_ids(&data, HidP_Output, caps.counts[4], caps.counts[5]),
+        isolated_collection: None,
     })
 }
 
-pub(super) fn inspect() -> Result<DescriptorEvidence, Error> {
+pub(super) fn inspect(shared: bool) -> Result<DescriptorEvidence, Error> {
     let path = crate::setup::mouse_path()?;
     // SAFETY: The path is terminated and desired access is zero. The scope contains no report I/O.
-    let raw = unsafe { CreateFileW(path.as_ptr(), 0, 0, null_mut(), 3, 0, null_mut()) };
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            if shared { 7 } else { 0 },
+            null_mut(),
+            3,
+            0,
+            null_mut(),
+        )
+    };
     if raw as isize == -1 {
-        return Err(classify(io::Error::last_os_error()));
+        return Err(Error::DescriptorOpen(io::Error::last_os_error()));
     }
     let file = Handle(raw);
-    let evidence = descriptor(&file)?;
+    let mut evidence = descriptor(&file)?;
     if crate::setup::mouse_path()? != path {
         return Err(Error::Disconnected);
     }
     TRACKER.active()?;
+    if !shared {
+        evidence.isolated_collection = Some(path);
+    }
     Ok(evidence)
 }
 
@@ -359,6 +373,7 @@ pub(super) fn exchange(
     cancel: &AtomicBool,
     approved_path: &[u16],
 ) -> Result<[u8; LENGTH - 1], Error> {
+    ledger::require_clear()?;
     let path = crate::setup::mouse_path()?;
     if path != approved_path {
         return Err(Error::InvalidApproval);
@@ -382,17 +397,7 @@ pub(super) fn exchange(
     }
     let file = Handle(raw);
     let evidence = descriptor(&file)?;
-    if usize::from(evidence.input_bytes) != LENGTH
-        || usize::from(evidence.output_bytes) != LENGTH
-        || evidence
-            .input_report_ids
-            .as_deref()
-            .is_some_and(|ids| ids != [0])
-        || evidence
-            .output_report_ids
-            .as_deref()
-            .is_some_and(|ids| ids != [0])
-    {
+    if !evidence.supports_fixed_framing() {
         return Err(Error::DescriptorMismatch);
     }
     if crate::setup::mouse_path()? != path {
@@ -401,6 +406,7 @@ pub(super) fn exchange(
     TRACKER.active()?;
     let mut output = [0; LENGTH];
     output[..REQUEST_PREFIX.len()].copy_from_slice(&REQUEST_PREFIX);
+    ledger::reserve_active()?;
     transfer(&file, &mut output, true, deadline, cancel)?;
     let mut input = [0; LENGTH];
     transfer(&file, &mut input, false, deadline, cancel)?;
