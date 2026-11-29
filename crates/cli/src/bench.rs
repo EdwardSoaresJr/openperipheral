@@ -226,22 +226,40 @@ fn descriptor(
             io::stdout().flush()?;
             confirmation.clear();
             io::stdin().read_line(&mut confirmation)?;
-            let result = grant.execute(session, confirmation.trim());
-            println!("Output transfer state: {}.", mouse::transmission().label());
-            if mouse::session_phase() == mouse::Phase::Quarantined {
-                println!(
-                    "Waiting for terminal completion and handle release. Do not retry or clear the ledger."
-                );
-                while mouse::session_phase() == mouse::Phase::Quarantined {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-            let reply = result?;
-            println!(
-                "Uncorrelated candidate version: {}; matches vendor baseline: {}.",
-                reply.candidate_version(),
-                reply.matches_baseline()
+            let console = cancellation::ConsoleGuard::install()?;
+            eprintln!(
+                "Ctrl+C requests cancellation. Leave this console open until the terminal report appears."
             );
+            let mut evidence = mouse::ExperimentEvidence::default();
+            let result = grant.execute(
+                session,
+                confirmation.trim(),
+                console.signal(),
+                &mut evidence,
+            );
+            drop(console);
+            let transmission = mouse::transmission();
+            let output_attempted = transmission != mouse::Transmission::NotAttempted;
+            let report = serde_json::json!({
+                "target": "DARK CORE RGB PRO wired 1B1C:1B80 interface 1 FF42:0001",
+                "outcome": result.as_ref().err().map_or_else(|| "uncorrelated_candidate".to_owned(), ToString::to_string),
+                "transmitted_bytes": evidence.transmitted_bytes,
+                "submitted_output_bytes": output_attempted.then_some(evidence.output_buffer_bytes),
+                "received_bytes": evidence.received_bytes,
+                "output_report_id": output_attempted.then_some(0),
+                "input_report_id": evidence.report_id,
+                "response_header_hex": evidence.response_header.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" "),
+                "elapsed_ms": evidence.elapsed.as_millis() as u64,
+                "terminal_elapsed_ms": evidence.terminal_elapsed.as_millis() as u64,
+                "transmission": transmission.label(),
+                "vendor_baseline": baseline.to_string(),
+                "candidate_firmware": evidence.candidate_firmware.map(|firmware| firmware.to_string()),
+                "candidate_matches_baseline": evidence.candidate_firmware.map(|firmware| firmware == baseline),
+                "response_identity_verified": false,
+                "terminal_resources_released": evidence.resources_released,
+            });
+            println!("Sanitized experiment evidence: {report}");
+            result?;
             return Ok(());
         }
         println!(
@@ -249,4 +267,63 @@ fn descriptor(
         );
     }
     Ok(())
+}
+
+#[cfg(feature = "mouse-firmware-experiment")]
+mod cancellation {
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+
+    extern "system" fn handler(event: u32) -> i32 {
+        // CTRL_C_EVENT and CTRL_BREAK_EVENT. Keep handling repeated signals during drain.
+        if matches!(event, 0 | 1) {
+            CANCEL.store(true, Ordering::Release);
+            return 1;
+        }
+        0
+    }
+
+    pub(super) struct ConsoleGuard;
+
+    impl ConsoleGuard {
+        pub(super) fn install() -> io::Result<Self> {
+            CANCEL.store(false, Ordering::Release);
+            // SAFETY: The callback and its atomic state have process lifetime.
+            if unsafe { SetConsoleCtrlHandler(handler, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+
+        pub(super) fn signal(&self) -> &AtomicBool {
+            &CANCEL
+        }
+    }
+
+    impl Drop for ConsoleGuard {
+        fn drop(&mut self) {
+            // SAFETY: Remove only the handler installed by this guard.
+            unsafe { SetConsoleCtrlHandler(handler, 0) };
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn console_callback_signals_cancellation_without_handling_close() {
+        CANCEL.store(false, Ordering::Release);
+        assert_eq!(handler(2), 0);
+        assert!(!CANCEL.load(Ordering::Acquire));
+        assert_eq!(handler(0), 1);
+        assert_eq!(handler(1), 1);
+        assert!(CANCEL.load(Ordering::Acquire));
+    }
 }

@@ -29,6 +29,7 @@ pub enum Transmission {
     NotAttempted,
     Uncertain,
     Completed,
+    Partial,
 }
 
 static TRANSMISSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -37,6 +38,7 @@ pub fn transmission() -> Transmission {
     match TRANSMISSION.load(Ordering::Acquire) {
         1 => Transmission::Uncertain,
         2 => Transmission::Completed,
+        3 => Transmission::Partial,
         _ => Transmission::NotAttempted,
     }
 }
@@ -47,6 +49,7 @@ impl Transmission {
             Self::NotAttempted => "not_attempted",
             Self::Uncertain => "attempted_completion_uncertain",
             Self::Completed => "output_completed",
+            Self::Partial => "output_partial",
         }
     }
 }
@@ -92,6 +95,8 @@ impl PreparedGrant {
         self,
         session: std::num::NonZeroU64,
         confirmation: &str,
+        cancel: &AtomicBool,
+        evidence: &mut ExperimentEvidence,
     ) -> Result<CandidateReply, Error> {
         if confirmation != EXECUTE_CONFIRMATION
             || self.0.qualified_firmware != QUALIFIED_MOUSE_BASELINE
@@ -100,7 +105,7 @@ impl PreparedGrant {
         {
             return Err(Error::InvalidApproval);
         }
-        exchange_firmware_candidate(self.0, session, &AtomicBool::new(false))
+        exchange_firmware_candidate(self.0, session, cancel, evidence)
     }
 }
 
@@ -222,21 +227,49 @@ impl PhysicalApproval {
 
 /// A normalized wire response without a verified response-identity predicate.
 pub struct CandidateReply {
-    pub normalized: [u8; LENGTH - 1],
+    normalized: [u8; LENGTH - 1],
     pub expected_firmware: Firmware,
+}
+
+/// Sanitized Win32 observations. Missing counts mean completion was not observed.
+#[derive(Default)]
+pub struct ExperimentEvidence {
+    pub transmitted_bytes: Option<usize>,
+    pub output_buffer_bytes: usize,
+    pub received_bytes: Option<usize>,
+    pub report_id: Option<u8>,
+    pub response_header: Vec<u8>,
+    pub candidate_firmware: Option<Firmware>,
+    pub elapsed: Duration,
+    pub terminal_elapsed: Duration,
+    pub resources_released: bool,
+}
+
+impl ExperimentEvidence {
+    fn record_input(&mut self, bytes: &[u8]) {
+        self.received_bytes = Some(bytes.len());
+        self.report_id = bytes.first().copied();
+        self.response_header
+            .extend(bytes.iter().skip(1).take(3).copied());
+        self.candidate_firmware = normalize(bytes).ok().map(|bytes| decode_candidate(&bytes));
+    }
 }
 
 impl CandidateReply {
     /// Upstream field interpretation for evidence review only.
     pub fn candidate_version(&self) -> Firmware {
-        Firmware {
-            major: self.normalized[3],
-            minor: self.normalized[4],
-            build: u16::from_le_bytes([self.normalized[5], self.normalized[6]]),
-        }
+        decode_candidate(&self.normalized)
     }
     pub fn matches_baseline(&self) -> bool {
         self.candidate_version() == self.expected_firmware
+    }
+}
+
+fn decode_candidate(normalized: &[u8; LENGTH - 1]) -> Firmware {
+    Firmware {
+        major: normalized[3],
+        minor: normalized[4],
+        build: u16::from_le_bytes([normalized[5], normalized[6]]),
     }
 }
 
@@ -366,12 +399,18 @@ pub fn exchange_firmware_candidate(
     approval: PhysicalApproval,
     session: std::num::NonZeroU64,
     cancel: &AtomicBool,
+    evidence: &mut ExperimentEvidence,
 ) -> Result<CandidateReply, Error> {
     use std::sync::{Arc, mpsc};
     let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
     let now = Instant::now();
     approval.check(session, now)?;
     let deadline = (now + Duration::from_secs(2)).min(approval.expires);
+    *evidence = ExperimentEvidence {
+        resources_released: true,
+        ..ExperimentEvidence::default()
+    };
+    TRANSMISSION.store(0, Ordering::Release);
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -379,53 +418,82 @@ pub fn exchange_firmware_candidate(
     let worker_stop = Arc::clone(&stop);
     let (send, receive) = mpsc::sync_channel(1);
     TRACKER.begin()?;
-    TRANSMISSION.store(0, Ordering::Release);
     if let Err(error) = std::thread::Builder::new()
         .name("openperipheral-hid-once".into())
         .spawn(move || {
             let expected_firmware = approval.qualified_firmware;
-            let reply =
-                run_owned(|| native::exchange(deadline, &worker_stop, &approval.collection)).map(
-                    |normalized| CandidateReply {
-                        normalized,
-                        expected_firmware,
-                    },
-                );
-            let _ = send.send(reply);
+            let mut observed = ExperimentEvidence::default();
+            let reply = run_owned(|| {
+                native::exchange(deadline, &worker_stop, &approval.collection, &mut observed)
+            })
+            .map(|normalized| CandidateReply {
+                normalized,
+                expected_firmware,
+            });
+            observed.resources_released = true;
+            let _ = send.send((reply, observed));
         })
     {
         TRACKER.released();
         return Err(Error::Os(error));
     }
-    // A delayed driver cannot make the caller hold its wait indefinitely. The worker
-    // keeps the file, event and buffers alive until Windows acknowledges completion.
+    evidence.resources_released = false;
+    let (terminal, interrupted, elapsed) =
+        wait_for_terminal(&receive, &TRACKER, cancel, &stop, now, deadline);
+    let (reply, mut observed) = terminal.map_err(|_| Error::Disconnected)?;
+    observed.elapsed = elapsed;
+    observed.terminal_elapsed = now.elapsed();
+    *evidence = observed;
+    match interrupted {
+        Some(error) => Err(error),
+        None => reply,
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_terminal<T>(
+    receive: &std::sync::mpsc::Receiver<T>,
+    tracker: &session::Tracker,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+    start: Instant,
+    deadline: Instant,
+) -> (
+    Result<T, std::sync::mpsc::RecvError>,
+    Option<Error>,
+    Duration,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut completion = None;
     loop {
-        let deadline_budget = deadline.saturating_duration_since(Instant::now());
-        if cancel.load(Ordering::Acquire) || deadline_budget.is_zero() {
-            TRACKER.cancelling();
-            TRACKER.quarantine();
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let cancelled = cancel.load(Ordering::Acquire);
+        if cancelled || budget.is_zero() {
+            let elapsed = start.elapsed();
+            tracker.cancelling();
+            tracker.quarantine();
             stop.store(true, Ordering::Release);
-            return Err(if cancel.load(Ordering::Acquire) {
+            let error = if cancelled {
                 Error::Cancelled
             } else {
                 Error::Deadline
-            });
+            };
+            // The owner stays alive until the worker drops the collection and mutex.
+            return (
+                completion.map_or_else(|| receive.recv(), Ok),
+                Some(error),
+                elapsed,
+            );
         }
-        match receive.recv_timeout(TICK.min(deadline_budget)) {
-            Ok(result) if cancel.load(Ordering::Acquire) || Instant::now() >= deadline => {
-                drop(result);
-                TRACKER.cancelling();
-                TRACKER.quarantine();
-                stop.store(true, Ordering::Release);
-                return Err(if cancel.load(Ordering::Acquire) {
-                    Error::Cancelled
-                } else {
-                    Error::Deadline
-                });
+        if let Some(result) = completion {
+            return (Ok(result), None, start.elapsed());
+        }
+        match receive.recv_timeout(TICK.min(budget)) {
+            Ok(result) => completion = Some(result),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return (Err(std::sync::mpsc::RecvError), None, start.elapsed());
             }
-            Ok(result) => return result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Disconnected),
         }
     }
 }
@@ -459,7 +527,12 @@ mod tests {
             .unwrap()
         };
         assert!(matches!(
-            grant(QUALIFIED_MOUSE_BASELINE).execute(session, PREPARE_CONFIRMATION),
+            grant(QUALIFIED_MOUSE_BASELINE).execute(
+                session,
+                PREPARE_CONFIRMATION,
+                &AtomicBool::new(false),
+                &mut ExperimentEvidence::default(),
+            ),
             Err(Error::InvalidApproval)
         ));
         assert!(matches!(
@@ -468,7 +541,12 @@ mod tests {
                 minor: 0,
                 build: 42
             })
-            .execute(session, EXECUTE_CONFIRMATION),
+            .execute(
+                session,
+                EXECUTE_CONFIRMATION,
+                &AtomicBool::new(false),
+                &mut ExperimentEvidence::default(),
+            ),
             Err(Error::InvalidApproval)
         ));
     }
@@ -506,6 +584,66 @@ mod tests {
         };
         assert!(reply.matches_baseline());
         assert_eq!(transmission(), Transmission::NotAttempted);
+    }
+
+    #[test]
+    fn sanitized_input_evidence_keeps_only_id_and_observed_header() {
+        let mut evidence = ExperimentEvidence::default();
+        evidence.record_input(&[0, 8, 2, 0x13, 5, 0, 41, 0, 0xff]);
+        assert_eq!(evidence.received_bytes, Some(9));
+        assert_eq!(evidence.report_id, Some(0));
+        assert_eq!(evidence.response_header, [8, 2, 0x13]);
+        let mut short = ExperimentEvidence::default();
+        short.record_input(&[7, 8]);
+        assert_eq!(short.received_bytes, Some(2));
+        assert_eq!(short.report_id, Some(7));
+        assert_eq!(short.response_header, [8]);
+        assert!(short.candidate_firmware.is_none());
+        let mut full = [0; LENGTH];
+        full[..8].copy_from_slice(&[0, 8, 2, 0x13, 5, 0, 41, 0]);
+        let mut evidence = ExperimentEvidence::default();
+        evidence.record_input(&full);
+        assert_eq!(evidence.candidate_firmware, Some(QUALIFIED_MOUSE_BASELINE));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn operator_cancel_waits_for_injected_terminal_evidence() {
+        use std::sync::mpsc;
+        let tracker = session::Tracker::new();
+        tracker.begin().unwrap();
+        tracker.active().unwrap();
+        let cancel = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (send, receive) = mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let (tracker_ref, cancel_ref, stop_ref) = (&tracker, &cancel, &stop);
+            let waiter = scope.spawn(move || {
+                let now = Instant::now();
+                wait_for_terminal(
+                    &receive,
+                    tracker_ref,
+                    cancel_ref,
+                    stop_ref,
+                    now,
+                    now + Duration::from_secs(2),
+                )
+            });
+            while !stop.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let phase = tracker.phase();
+            let finished = waiter.is_finished();
+            let second_attempt = tracker.begin();
+            tracker.released();
+            send.send(65).unwrap();
+            let (result, interrupted, _) = waiter.join().unwrap();
+            assert_eq!(phase, Phase::Quarantined);
+            assert!(!finished);
+            assert!(matches!(second_attempt, Err(Error::Contended)));
+            assert_eq!(result.unwrap(), 65);
+            assert!(matches!(interrupted, Some(Error::Cancelled)));
+        });
     }
 
     #[cfg(windows)]
