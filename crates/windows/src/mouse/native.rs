@@ -306,6 +306,21 @@ pub fn with_link_collection<T>(
 
 #[cfg(feature = "link-diagnostic")]
 impl LinkCollection {
+    /// Upstream orderly hand-back submits the fixed hardware-mode packet without waiting for a reply.
+    pub fn request_hardware_mode(&self) -> io::Result<()> {
+        let mut packet = [0; 513];
+        packet[..7].copy_from_slice(&[0, 0, 1, 1, 3, 0, 1]);
+        transfer(
+            &self.0,
+            &mut packet,
+            true,
+            Instant::now() + Duration::from_secs(1),
+            &AtomicBool::new(false),
+            None,
+        )
+        .map_err(io::Error::other)
+    }
+
     pub fn exchange(
         &self,
         request: &[u8; 513],

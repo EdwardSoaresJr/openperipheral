@@ -15,9 +15,22 @@ Corsair documents that TITAN RX and RX RGB can save fan and pump behavior in Dev
 3. After fallback and restoration succeed, separately authorize one exclusive LINK diagnostic transaction. Confirm the collection, firmware, current telemetry and release procedure. Compare the response with the iCUE baseline. Endpoint selection changes shared state. Keep startup, mode changes, RGB and duty writes out of the discovery trial.
 4. Abort on lost readings, contention, unexpected framing, a threshold crossing, or failed handback. Cancel and drain owned I/O, release the collection, restore iCUE, and recheck cooling. If safe cooling cannot be confirmed, end the rehearsal and use the owner's system shutdown plan.
 
-Fallback and restoration have not been physically verified on this machine. Leave iCUE in control until an independently monitored rehearsal is separately approved.
+The observed fallback and restoration for one supervised rehearsal are recorded below. Keep iCUE in control outside an approved diagnostic.
 
 ## Primary-PC temperature and fallback readiness
+
+The owner recorded this iCUE baseline on November 29, 2026. Both RX fans and the TITAN pump displayed Balanced in Device Memory Mode.
+
+| Measurement | Normal iCUE | Device Memory Mode while iCUE was open |
+| --- | ---: | ---: |
+| RX RGB Fan #1 | 761 RPM | 805 RPM |
+| RX RGB Fan #2 | 757 RPM | 791 RPM |
+| TITAN 240 RX pump | 2173 RPM | 2190 RPM |
+| Coolant | 33.7 °C | 34.2 °C |
+
+These are vendor observations with iCUE open. Persistent settings and post-exit cooling remain unverified. Compare future readings in the corresponding control mode and record channel mapping before assigning a reported LINK slot to an individual RX fan. The observations are references rather than abort limits.
+
+An independent HWiNFO log was advancing while iCUE remained active. Example readings were 42.9–43.2 °C from CPU Tctl/Tdie and 2276–2280 RPM from the motherboard AIO Pump channel. The source does not publish an independent coolant or RX-fan signal. Verify that the motherboard tach channel represents the TITAN before using it for the fallback rehearsal. The supervisor treats a drop of 20% from the immediately sampled pump baseline, a missing tach, stale samples, or agreed CPU limits as an abort.
 
 The ASUS ROG STRIX X570-I GAMING has a firmware monitoring view, but that view is unavailable while Windows runs. No ACPI or third-party WMI CPU temperature could be read in the Codex session. ACPI thermal zones can represent platform zones rather than CPU package sensors, so OpenPeripheral does not substitute them for package temperature. [ASUS motherboard manual](https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM4/ROG_STRIX_X570-I_GAMING/E15891_ROG_STRIX_X570-I_GAMING_UM_V2_WEB.pdf)
 
@@ -29,9 +42,23 @@ The [readiness launcher](../../tools/Check-LinkFallbackReadiness.cmd) only sampl
 
 ## LINK transport
 
-The LINK codec adapts OpenLinkHubWindows firmware, endpoint and RGB packet framing with the existing topology and telemetry decoders. The opt-in native diagnostic opens the exact LINK vendor HID collection without sharing and reuses the deadline-bound Windows overlapped I/O. It requests firmware, topology, speed and temperature with no software-mode or duty writes. Windows report lengths and ID 0 must match the pinned hidapi framing before output. The endpoint exchange stops on ambiguous status, a wrong type, an unexpected continuation or an expired deadline. It has been tested with injected I/O only. After a complete native diagnostic the desktop can display a timestamped hardware candidate separately from simulation, with no background polling or control implied.
+### Physical results, November 29, 2026
 
-Native shared Windows descriptor access succeeded on interface 0, usage FF42:0001, with 513-byte input and output reports, no feature reports, and report ID 0 in both directions. The collection was released without output. This qualifies descriptor framing and leaves exclusive transport ownership unverified. The OpenLinkHub Sensors mapping was unavailable in the native check. The readiness launcher automatically checks a running HWiNFO CSV named OpenPeripheral-HWiNFO.csv in the Windows Documents known folder. HWiNFO documents unattended command-line sensor logging as a Pro feature. [HWiNFO license comparison](https://www.hwinfo.com/licenses/)
+The supervised fallback rehearsal recorded four independent samples with iCUE closed. CPU temperature was 39.0–40.5 °C and the TITAN tach was 2,209–2,242 RPM. The owner observed both RX fans running and confirmed cooling readings resumed after iCUE relaunched. Coolant temperature was unavailable independently during the gap.
+
+The first native exchange read LINK firmware 4.1.656. Topology returned status 3 in a later run without a mode transition. The supervised software-mode probe subsequently read the following topology. A separate successful telemetry run produced this snapshot:
+
+| Port | Channel | Device mapping | Measured telemetry |
+| --- | --- | --- | --- |
+| 1 | 1 | TITAN 240 RX, type 17/model 4 | Pump 2,167 RPM, coolant 33.6 °C |
+| 2 | 13 | RX RGB, type 15/model 0 | Fan 723 RPM |
+| 2 | 14 | RX RGB, type 15/model 0 | Fan 722 RPM |
+
+RPM and temperature reads request a continuation only when the declared fixed-width records exceed one report. The telemetry launcher completed the hardware-mode return write and verified iCUE running one second after exit. This establishes a bounded snapshot and successful process restoration. Fan/pump writes, steady-state monitoring, and crash recovery during software mode remain unverified. OpenPeripheral displays the captured snapshot with its timestamp.
+
+The LINK codec adapts OpenLinkHubWindows firmware, endpoint and RGB packet framing with the existing topology and telemetry decoders. The opt-in native diagnostic opens the exact LINK vendor HID collection without sharing and reuses the deadline-bound Windows overlapped I/O. The supervised telemetry path requests firmware first, then briefly enters software mode to read topology, speed and temperature. It sends no duty or lighting changes. Windows report lengths and ID 0 must match the pinned hidapi framing before output. The endpoint exchange stops on ambiguous status, a wrong type, an unexpected continuation or an expired deadline. Injected tests cover failure handling. The bounded physical run is recorded above. After a complete native diagnostic the desktop can display a timestamped hardware candidate separately from simulation, with no background polling or control implied.
+
+Native shared Windows descriptor access succeeded on interface 0, usage FF42:0001, with 513-byte input and output reports, no feature reports, and report ID 0 in both directions. The collection was released without output. This qualifies descriptor framing. The subsequent physical diagnostics also acquired exclusive transport access during the supervised handoff. The OpenLinkHub Sensors mapping was unavailable in the native check. The readiness launcher automatically checks a running HWiNFO CSV named OpenPeripheral-HWiNFO.csv in the Windows Documents known folder. HWiNFO documents unattended command-line sensor logging as a Pro feature. [HWiNFO license comparison](https://www.hwinfo.com/licenses/)
 
 The first packet is the fixed firmware query. A valid firmware candidate is printed before the first topology endpoint opens. If any close, open, read or continuation step fails, the diagnostic reports the failed phase and treats endpoint state as uncertain. It issues no further LINK operations, drains any outstanding Windows I/O, releases ownership, and leaves restoration to the supervised iCUE procedure. An incomplete run does not replace the prior desktop snapshot.
 

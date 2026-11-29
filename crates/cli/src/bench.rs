@@ -289,7 +289,6 @@ fn descriptor(
     Ok(())
 }
 
-#[cfg(any(feature = "mouse-firmware-experiment", feature = "link-diagnostic"))]
 pub(crate) mod cancellation {
     use std::{
         io,

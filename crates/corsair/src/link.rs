@@ -32,7 +32,7 @@ impl Endpoint {
 
 pub struct EndpointReply {
     first: [u8; 512],
-    continuation: [u8; 512],
+    continuation: Option<[u8; 512]>,
 }
 
 /// Pack a simulated RGB frame using the upstream 508-byte chunk format.
@@ -68,7 +68,7 @@ impl EndpointReply {
     pub fn reports(&self) -> LinkReports<'_> {
         LinkReports {
             first: &self.first,
-            continuation: Some(&self.continuation),
+            continuation: self.continuation.as_ref().map(<[u8; 512]>::as_slice),
         }
     }
 }
@@ -122,15 +122,24 @@ pub fn read_endpoint(
             ),
         ));
     }
-    let continuation = transfer("continuation", &[0x08, 0x01])?;
-    if continuation[..4] != first[..4] || continuation == first {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{endpoint:?} continuation did not match; endpoint state uncertain, restore iCUE after release"
-            ),
-        ));
-    }
+    // Fixed-width sensor records declare their count in byte 6. A second read
+    // is only needed if the declared records cannot fit in the first report.
+    let continuation = if matches!(endpoint, Endpoint::Topology)
+        || usize::from(first[6]) * 3 > first.len() - 7
+    {
+        let next = transfer("continuation", &[0x08, 0x01])?;
+        if next[..4] != first[..4] || next == first {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{endpoint:?} continuation did not match; endpoint state uncertain, restore iCUE after release"
+                ),
+            ));
+        }
+        Some(next)
+    } else {
+        None
+    };
     transfer("final close", &[0x05, 0x01, 0x01])?;
     Ok(EndpointReply {
         first,
@@ -273,17 +282,18 @@ mod tests {
             let mut reply = [0; 512];
             if commands.len() == 3 {
                 reply[4..6].copy_from_slice(&[0x25, 0]);
+                reply[6] = 15;
             }
             Ok(reply)
         })
         .unwrap();
         assert_eq!(result.reports().first[4], 0x25);
+        assert!(result.reports().continuation.is_none());
         assert_eq!(
             commands,
             [
                 [5, 1, 1, 0x17],
                 [0x0d, 1, 0x17, 0],
-                [8, 1, 0x17, 0],
                 [8, 1, 0x17, 0],
                 [5, 1, 1, 0x17]
             ]
@@ -311,6 +321,7 @@ mod tests {
             let mut reply = [0; 512];
             if calls == 3 {
                 reply[4..6].copy_from_slice(&[0x10, 0]);
+                reply[6] = 255;
             }
             Ok(reply)
         })

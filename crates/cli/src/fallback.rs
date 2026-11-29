@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::bench::cancellation::ConsoleGuard;
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -7,6 +8,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::Ordering,
     thread::sleep,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -17,30 +19,58 @@ const ICUE: &str = r#"
 $ErrorActionPreference='Stop'
 $path=Join-Path $env:ProgramFiles 'Corsair\Corsair iCUE5 Software\iCUE.exe'
 $session=(Get-Process -Id $PID).SessionId
-$matches=@(Get-Process -Name iCUE -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $session -and $_.Path -eq $path})
+$controllers=@(Get-Process -Name iCUE -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $session -and $_.Path -eq $path})
 $signature=Get-AuthenticodeSignature -LiteralPath $path
 if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Corsair'){throw 'iCUE executable signature could not be verified'}
 switch ($env:OP_FALLBACK_ACTION) {
-  'verify' { if($matches.Count -ne 1 -or $matches[0].MainWindowHandle -eq 0){throw 'Open the iCUE window for the normal-close rehearsal'} }
-  'close'  { if($matches.Count -ne 1 -or !$matches[0].CloseMainWindow() -or !$matches[0].WaitForExit(2500)){throw 'iCUE did not exit normally; no process was forced closed'} }
-  'restore' { if(!$matches.Count){Start-Process -FilePath $path -WindowStyle Hidden} }
+  'verify' { if($controllers.Count -ne 1){throw ('Expected one signed iCUE process in this Windows session; found ' + $controllers.Count)} }
+  'close'  { if($controllers.Count -ne 1 -or !$controllers[0].CloseMainWindow() -or !$controllers[0].WaitForExit(2500)){throw 'iCUE did not exit normally; no process was forced closed'} }
+  'exited' { if($controllers.Count -ne 0){throw 'iCUE still running'} }
+  'restore' { if(!$controllers.Count){Start-Process -FilePath $path -WindowStyle Hidden} }
+  'running' { if($controllers.Count -ne 1){throw 'iCUE is not yet present in the original Windows session'} }
   default { throw 'Unsupported iCUE operation' }
 }
 "#;
 
 const READ_CSV: &str = r#"
 $ErrorActionPreference='Stop'
+Add-Type -AssemblyName Microsoft.VisualBasic
 $header=Get-Content -LiteralPath $env:OP_FALLBACK_CSV -TotalCount 1
 $tail=@(Get-Content -LiteralPath $env:OP_FALLBACK_CSV -Tail 4 | Where-Object {$_ -and $_ -ne $header})
-$row=@($header; $tail) | ConvertFrom-Csv | Select-Object -Last 1
-if(!$row.Date -or !$row.Time){$row=@($header; $tail) | ConvertFrom-Csv -UseCulture | Select-Object -Last 1}
-$fields=@($row.PSObject.Properties | Where-Object Name -match '^CPU \(Tctl/Tdie\)')
+function Parse-Line($line, $delimiter) {
+    $reader=[IO.StringReader]::new([string]$line)
+    $parser=[Microsoft.VisualBasic.FileIO.TextFieldParser]::new($reader)
+    try {$parser.SetDelimiters([string]$delimiter); ,$parser.ReadFields()} finally {$parser.Dispose()}
+}
+$delimiter=','
+$names=Parse-Line $header $delimiter
+if($names.Count -lt 3) {
+    $delimiter=(Get-Culture).TextInfo.ListSeparator
+    $names=Parse-Line $header $delimiter
+}
+$cpu=@(for($i=0;$i -lt $names.Count;$i++){if($names[$i] -match '^CPU \(Tctl/Tdie\)'){$i}})
+$date=[Array]::IndexOf($names,'Date')
+$clock=[Array]::IndexOf($names,'Time')
+if($cpu.Count -ne 1 -or $date -lt 0 -or $clock -lt 0){throw 'CSV needs Date, Time and a unique CPU (Tctl/Tdie) column'}
+$row=$null
+for($i=$tail.Count-1;$i -ge 0;$i--){
+    try {$candidate=Parse-Line $tail[$i] $delimiter} catch {continue}
+    # HWiNFO may be appending the latest line while we read.
+    if($candidate.Count -eq $names.Count){$row=$candidate;break}
+}
 $time=[DateTimeOffset]::MinValue
 $value=[double]::NaN
-if($fields.Count -ne 1 -or ![DateTimeOffset]::TryParse("$($row.Date) $($row.Time)",[ref]$time) -or ![double]::TryParse([string]$fields[0].Value,[ref]$value)){throw 'CSV needs Date, Time and a unique CPU (Tctl/Tdie) column'}
+if(!$row){throw 'No complete CPU sample could be read from the CSV'}
+$stamp="$($row[$date]) $($row[$clock])"
+$parsed=[DateTimeOffset]::TryParse($stamp,[ref]$time) -or [DateTimeOffset]::TryParseExact($stamp,[string[]]@('d.M.yyyy H:m:s.FFF','d.M.yyyy H:m:s'),[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeLocal,[ref]$time)
+if(!$parsed -or ![double]::TryParse([string]$row[$cpu[0]],[ref]$value)){throw 'No complete CPU sample could be read from the CSV'}
 $age=([DateTimeOffset]::Now-$time).TotalMilliseconds
 if($age -lt 0 -or $age -gt 5000 -or !($value -ge 0 -and $value -le 110)){throw 'Independent CSV sample is stale or invalid'}
-@{source='HWiNFO CPU CSV'; celsius=$value; sample_tick_ms=$time.ToUnixTimeMilliseconds(); age_ms=[long]$age} | ConvertTo-Json -Compress
+$pump=@(for($i=0;$i -lt $names.Count;$i++){if($names[$i] -eq 'AIO Pump [RPM]'){$i}})
+$rpm=0
+$rpmValue=$null
+if($pump.Count -eq 1 -and [int]::TryParse([string]$row[$pump[0]],[ref]$rpm) -and $rpm -ge 0){$rpmValue=$rpm}
+@{source='HWiNFO CPU CSV'; celsius=$value; motherboard_aio_pump_rpm=$rpmValue; sample_tick_ms=$time.ToUnixTimeMilliseconds(); age_ms=[long]$age} | ConvertTo-Json -Compress
 "#;
 
 fn powershell(script: &str) -> io::Result<Command> {
@@ -147,7 +177,23 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     {
         let directory = Path::new(directory);
         fs::write(directory.join("watchdog.ready"), b"armed")?;
-        sleep(Duration::from_secs(25));
+        let wait_until = Instant::now() + Duration::from_secs(80);
+        loop {
+            if directory.join("watchdog.done").is_file() {
+                return Ok(());
+            }
+            if icue("exited").is_ok() {
+                break;
+            }
+            if Instant::now() >= wait_until {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(250));
+        }
+        sleep(Duration::from_secs(15));
+        if directory.join("watchdog.done").is_file() {
+            return Ok(());
+        }
         let outcome = icue("restore");
         record(
             directory,
@@ -160,8 +206,16 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         [operation] if operation == "check" => (None, None),
         [operation, path] if operation == "check" => (Some(Path::new(path)), None),
         [operation, ceiling, rise, confirmation, rest @ ..]
-            if (operation == "approved" || operation == "diagnostic-approved")
-                && confirmation == "saved-profiles-and-independent-cooling-confirmed"
+            if matches!(
+                operation.to_str(),
+                Some(
+                    "approved"
+                        | "firmware-approved"
+                        | "telemetry-approved"
+                        | "mode-probe-approved"
+                        | "mode-telemetry-approved"
+                )
+            ) && confirmation == "owner-approved-supervised-cooling-check"
                 && rest.len() <= 1 =>
         {
             let ceiling: f64 = ceiling.to_string_lossy().parse()?;
@@ -173,9 +227,9 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             {
                 return Err(io::Error::other("Supply agreed positive thermal limits").into());
             }
-            let diagnostic = operation == "diagnostic-approved";
+            let diagnostic = operation.to_str().filter(|&action| action != "approved");
             if std::env::var_os("GITHUB_ACTIONS").is_some()
-                || (diagnostic && !cfg!(feature = "link-diagnostic"))
+                || (diagnostic.is_some() && !cfg!(feature = "link-diagnostic"))
             {
                 return Err(io::Error::other(
                     "The supervised LINK diagnostic requires a native opt-in build",
@@ -214,7 +268,7 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 fn observe(
     directory: &Path,
     csv: Option<&Path>,
-    limits: Option<(f64, f64, bool)>,
+    limits: Option<(f64, f64, Option<&str>)>,
 ) -> Result<(), Box<dyn Error>> {
     let first = sample(csv)?;
     record(directory, "baseline", first.clone())?;
@@ -229,6 +283,17 @@ fn observe(
         return Ok(());
     };
     icue("verify")?;
+    let console = ConsoleGuard::install()?;
+    let check_cancel = || {
+        if console.signal().load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Owner cancelled the supervised run",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     {
         use std::os::windows::process::CommandExt;
         Command::new(std::env::current_exe()?)
@@ -251,17 +316,63 @@ fn observe(
     if baseline >= ceiling {
         return Err(io::Error::other("Baseline already exceeds the agreed limit").into());
     }
+    let pump_floor = if csv.is_some() {
+        let baseline_pump = before["motherboard_aio_pump_rpm"]
+            .as_u64()
+            .filter(|&rpm| rpm > 0)
+            .ok_or_else(|| io::Error::other("The independent AIO pump tach is unavailable"))?;
+        let floor = baseline_pump * 80 / 100;
+        record(directory, "pump_abort_floor_rpm", json!(floor))?;
+        Some(floor)
+    } else {
+        None
+    };
+    let check_pump = |sample: &Value| {
+        if let Some(floor) = pump_floor
+            && sample["motherboard_aio_pump_rpm"]
+                .as_u64()
+                .is_none_or(|rpm| rpm <= floor)
+        {
+            return Err(io::Error::other(
+                "Independent AIO pump tach fell 20% or became unavailable",
+            ));
+        }
+        Ok(())
+    };
     let observation = (|| -> Result<(), Box<dyn Error>> {
-        icue("close")?;
+        check_cancel()?;
+        {
+            record(directory, "waiting_for_tray_exit", json!(null))?;
+            println!(
+                "Use Exit or Quit in the iCUE notification-area menu when ready. Check the hidden-icons arrow beside the clock. You have 60 seconds."
+            );
+            let exit_until = Instant::now() + Duration::from_secs(60);
+            loop {
+                check_cancel()?;
+                if icue("exited").is_ok() {
+                    break;
+                }
+                if Instant::now() >= exit_until {
+                    return Err(io::Error::other(
+                        "iCUE remained active; no process was forced closed",
+                    )
+                    .into());
+                }
+                sleep(Duration::from_millis(250));
+            }
+        }
+        record(directory, "icue_process_exited", json!(true))?;
         #[cfg(feature = "link-diagnostic")]
-        if diagnostic {
+        if let Some(scope) = diagnostic {
             let mut last_read: Option<Instant> = None;
-            return crate::link_diagnostic::run_monitored(|| {
+            return crate::link_diagnostic::run_monitored(console.signal(), scope, || {
+                check_cancel()?;
                 if last_read.is_some_and(|read| read.elapsed() < Duration::from_secs(1)) {
                     return Ok(());
                 }
                 let current = sample(csv).map_err(|error| io::Error::other(error.to_string()))?;
                 record(directory, "diagnostic_observation", current.clone())?;
+                check_pump(&current)?;
                 let temperature = current["celsius"]
                     .as_f64()
                     .ok_or_else(|| io::Error::other("Missing CPU value"))?;
@@ -275,9 +386,14 @@ fn observe(
         let _ = diagnostic;
         let mut last_tick = before["sample_tick_ms"].as_u64();
         for _ in 0..4 {
-            sleep(Duration::from_secs(2));
+            for _ in 0..20 {
+                check_cancel()?;
+                sleep(Duration::from_millis(100));
+            }
+            check_cancel()?;
             let current = sample(csv)?;
             record(directory, "observation", current.clone())?;
+            check_pump(&current)?;
             let current_tick = current["sample_tick_ms"].as_u64();
             let temperature = current["celsius"]
                 .as_f64()
@@ -299,9 +415,21 @@ fn observe(
         json!(restoration.as_ref().err().map(ToString::to_string)),
     )?;
     restoration?;
+    let verify_until = Instant::now() + Duration::from_secs(12);
+    loop {
+        match icue("running") {
+            Ok(()) => {
+                record(directory, "icue_process_restored", json!(true))?;
+                fs::write(directory.join("watchdog.done"), b"verified")?;
+                break;
+            }
+            Err(error) if Instant::now() >= verify_until => return Err(error.into()),
+            Err(_) => sleep(Duration::from_millis(500)),
+        }
+    }
     observation?;
     println!(
-        "iCUE relaunch requested. Verify the original profile and fan, pump and coolant readings."
+        "iCUE process verified running. Verify the original profile and fan, pump and coolant readings."
     );
     Ok(())
 }
@@ -325,6 +453,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sample(Some(&path)).unwrap()["celsius"], 42.5);
+        let localized = String::from_utf8(
+            output(powershell(r#"(Get-Date).ToString('d.M.yyyy,H:m:s.fff')"#).unwrap()).unwrap(),
+        )
+        .unwrap();
+        fs::write(&path, format!(
+            "Date,Time,Chipset,Chipset,CPU (Tctl/Tdie) [C],AIO Pump [RPM]\n{},60,61,43.1,2276\n",
+            localized.trim(),
+        )).unwrap();
+        let parsed = sample(Some(&path)).unwrap();
+        assert_eq!(parsed["celsius"], 43.1);
+        assert_eq!(parsed["motherboard_aio_pump_rpm"], 2276);
         fs::write(
             &path,
             "Date,Time,CPU (Tctl/Tdie) [C]\n2001-01-01,12:00:00,42.5\n",
