@@ -1,0 +1,5 @@
+openperipheral-inventory-*.json
+*.user
+target/
+node_modules/
+dist/
