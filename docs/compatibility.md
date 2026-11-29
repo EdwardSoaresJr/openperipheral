@@ -11,3 +11,5 @@ The diagnostic covers Windows-present USB nodes and HID collections with metadat
 | Ryzen 9 5900X and RTX 3060 | Listed in the brief. | Host sensor integrations vary by project and platform. | Exact host identity and usable sensor sources. No CPU/GPU temperature read was part of this run. |
 
 PnP revision values are descriptor metadata. Hardware revisions and firmware remain unknown until confirmed independently. Hub presence alone does not establish any downstream model. See [upstream provenance](upstream.md).
+
+The [Gate B protocol discovery plan](protocols/gate-b-discovery.md) maps the observed HID interfaces to upstream candidate transactions. All active firmware, topology, telemetry and configuration capabilities remain unqualified. The wired mouse uses interface 1, usage `FF42:0001`, as the upstream firmware-query candidate. Its interface 2 and the hub's interface 1 remain excluded from the plan.

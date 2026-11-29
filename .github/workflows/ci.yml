@@ -16,4 +16,23 @@ jobs:
           persist-credentials: false
       - name: Test inventory parsing and SetupAPI enumeration
         shell: powershell
-        run: ./tests/Test-Inventory.ps1
+        run: |
+          ./tests/Test-Inventory.ps1 6>$null
+          'Windows C# compilation, OS enumeration, parser unit fixtures, sanitized export, filtering and overwrite protection passed.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify Gate A license inventory
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path LICENSE) -or !(Test-Path docs/dependency-licenses.md)) {
+            throw 'The project license and dependency inventory must both be present.'
+          }
+          $workflow = Get-Content -Raw .github/workflows/ci.yml
+          $inventory = Get-Content -Raw docs/dependency-licenses.md
+          foreach ($reference in [regex]::Matches($workflow, '(?m)^\s*- uses:\s*(\S+)')) {
+            $actionRef = $reference.Groups[1].Value
+            if ($actionRef -notmatch '^([\w./-]+)@([a-f0-9]{40})$' -or
+                !$inventory.Contains($Matches[1]) -or !$inventory.Contains($Matches[2])) {
+              throw 'Each CI action must be pinned and listed in the dependency inventory.'
+            }
+          }
+          'Gate A license inventory present. The current tree has no Rust crate or application package graph, so Rust build, rustfmt, Clippy and crate-license scans are inapplicable.' >> $env:GITHUB_STEP_SUMMARY

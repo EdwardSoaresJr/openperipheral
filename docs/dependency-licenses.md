@@ -1,0 +1,28 @@
+# Dependency license inventory
+
+| Included component | Scope | License and distribution |
+| --- | --- | --- |
+| OpenPeripheral PowerShell/C# code and tests | Repository source | GPL-3.0-only. Retain copyright and SPDX notices and provide the license and applicable corresponding source when distributing. |
+| Windows PowerShell 5.1 and inbox .NET Framework compiler/runtime | Host prerequisite | Microsoft Windows/platform terms. The repository ships scripts and original C# source, and does not bundle PowerShell, compiler or runtime binaries. |
+| Windows SetupAPI | Host OS API | Microsoft Windows platform terms. The diagnostic links at runtime to the system DLL, which is not redistributed. |
+| actions/checkout v4.2.2, `11bd71901bbe5b1630ceea73d27597364c9af683` | Hosted CI | MIT at the pinned commit. GitHub executes it in CI, and OpenPeripheral does not redistribute the action or its bundled dependencies. Preserve upstream license notices if redistribution is proposed. [Pinned license](https://github.com/actions/checkout/blob/11bd71901bbe5b1630ceea73d27597364c9af683/LICENSE) |
+| GitHub Actions Windows runner image | Hosted CI environment | `windows-2025` is a hosted image label with platform tooling under separate terms. The image and tools are not shipped. |
+
+The current repository has no Cargo, npm or other application package graph, vendored code, or shipped binary dependency. Future Rust crates, build scripts, drivers, SDKs, installers and webview dependencies require review when introduced. Add one row per direct and transitive shipped component at its exact version, with license evidence, notices, exceptions, source delivery and attribution before release.
+
+## Pinned upstream evidence and reuse
+
+The [upstream audit](upstream.md) identifies audited snapshots and links their license evidence. Those repositories serve as protocol research sources. Gate A contains no source imports. An independently written protocol description should identify the original observation and source. Adapted expressive text or source requires a separate license analysis and provenance record.
+
+| Pinned source | Reuse position |
+| --- | --- |
+| OpenLinkHub `5cf1722f`, OpenLinkHubWindows `ff8c391b`, LinkMystic `b95b1789` | All include GPL v3 license text. Verify exact source file terms, upstream ports, bundled art and dependencies before import. Preserve credits and notices, identify changes and satisfy GPLv3 distribution requirements. |
+| ckb-next `e22eaf2f` | Project declares GPL v2. Treat code as research-only unless a specific file grants a later version or separate permission. GPL-2.0-only is incompatible with the project license. |
+| ckb-next/corsair-protocol `d628c914` | Documentation declares CC BY-SA 4.0. Keep attribution, license link and modification notices for adaptations and review share-alike obligations. |
+| OpenRGB `9c8911c6` | Root GPL v2 text. Reviewed LINK detector identifies GPL-2.0-or-later. Review every proposed file and linked dependency separately before electing GPLv3. |
+| HIDAPI `71c88299` | Offers GPL v3, BSD-style or original terms. BSD-style is a candidate with copyright, conditions and disclaimer retained as required in source and binary distributions. |
+| liquidctl `292dc561`, coolerlink `d157235b` | Examined liquidctl Corsair drivers declare GPL-3.0-or-later. coolerlink declares GPL-3.0-only and credits OpenLinkHub. Preserve the upstream chain of attribution if reusing. |
+| Corsair iCUE SDK `890bc3e2` | Redistribution rights for vendor binaries and other components are unverified. Excluded from reuse and packaging. |
+| Tauri `9379ff12` | Upstream identifies MIT/Apache-2.0 for code where applicable and separate terms for the logo. The study does not cover WebView2 redistribution or a future package graph. |
+
+License ambiguities block importing the affected file or artifact. They do not prevent citing a commit as protocol research.

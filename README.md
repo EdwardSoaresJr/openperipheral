@@ -2,7 +2,7 @@
 
 OpenPeripheral is an open-source, offline-first desktop hardware management project for Windows first. Its initial target is an alternative to Corsair iCUE and Corsair Web Hub for the iCUE LINK System Hub, RX RGB fans, TITAN 240 RX and DARK CORE RGB PRO.
 
-Gate A ships a read-only Windows diagnostic. See the [Gate A report](GATE-A.md), [compatibility matrix](docs/compatibility.md), [architecture decision](docs/adr/0001-architecture.md), [cooling safety design](docs/safety.md), and [roadmap](docs/roadmap.md).
+Gate A ships a read-only Windows diagnostic. See the [Gate A report](GATE-A.md), [closeout](docs/gate-a-closeout.md), [compatibility matrix](docs/compatibility.md), [architecture decision](docs/adr/0001-architecture.md), [cooling safety design](docs/safety.md), and [roadmap](docs/roadmap.md).
 
 ## Collect a Windows diagnostic
 
