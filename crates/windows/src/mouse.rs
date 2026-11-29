@@ -13,6 +13,7 @@ use std::{
 const LENGTH: usize = 65;
 const TICK: Duration = Duration::from_millis(10);
 const REQUEST_PREFIX: [u8; 4] = [0, 8, 2, 0x13];
+mod ledger;
 mod session;
 pub use session::Phase;
 static TRACKER: session::Tracker = session::Tracker::new();
@@ -50,25 +51,85 @@ impl Transmission {
     }
 }
 
-#[derive(Debug)]
 pub struct DescriptorEvidence {
     pub input_bytes: u16,
     pub output_bytes: u16,
     pub feature_bytes: u16,
     pub input_report_ids: Option<Vec<u8>>,
     pub output_report_ids: Option<Vec<u8>>,
+    isolated_collection: Option<Vec<u16>>,
 }
 
-pub const DESCRIPTOR_CONFIRMATION: &str = "OPEN DARK CORE DESCRIPTOR ONLY";
+impl DescriptorEvidence {
+    pub fn supports_fixed_framing(&self) -> bool {
+        usize::from(self.input_bytes) == LENGTH
+            && usize::from(self.output_bytes) == LENGTH
+            && self.input_report_ids.as_deref() == Some(&[0])
+            && self.output_report_ids.as_deref() == Some(&[0])
+    }
+}
+
+pub const PREPARE_CONFIRMATION: &str = "PREPARE ONE DARK CORE FIRMWARE GRANT";
+pub const RECOVERY_CONFIRMATION: &str = "CLEAR DARK CORE INTERRUPTED OPERATION";
+
+/// Sealed review grant. The preview exports no way to turn it into an executable grant.
+pub struct PreparedGrant(PhysicalApproval);
+
+impl PreparedGrant {
+    pub fn check(&self, session: std::num::NonZeroU64) -> Result<(), Error> {
+        self.0.check(session, Instant::now())
+    }
+}
+
+pub fn prepare_firmware_grant(
+    mut evidence: DescriptorEvidence,
+    baseline: Firmware,
+    session: std::num::NonZeroU64,
+    confirmation: &str,
+) -> Result<PreparedGrant, Error> {
+    if confirmation != PREPARE_CONFIRMATION || !evidence.supports_fixed_framing() {
+        return Err(Error::InvalidApproval);
+    }
+    let collection = evidence
+        .isolated_collection
+        .take()
+        .ok_or(Error::InvalidApproval)?;
+    Ok(PreparedGrant(PhysicalApproval {
+        identity: TARGET,
+        collection,
+        qualified_firmware: baseline,
+        report_id: 0,
+        input_len: LENGTH,
+        output_len: LENGTH,
+        session,
+        expires: Instant::now() + Duration::from_secs(30),
+        maximum_transactions: 1,
+    }))
+}
 
 #[cfg(windows)]
-pub fn inspect_descriptor(confirmation: &str) -> Result<DescriptorEvidence, Error> {
-    if confirmation != DESCRIPTOR_CONFIRMATION {
+pub fn confirm_recovery(confirmation: &str) -> Result<(), Error> {
+    if confirmation != RECOVERY_CONFIRMATION {
         return Err(Error::InvalidApproval);
     }
     let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
     TRACKER.begin()?;
-    run_owned(native::inspect)
+    run_owned(ledger::recover)
+}
+
+pub const DESCRIPTOR_CONFIRMATION: &str = "OPEN DARK CORE DESCRIPTOR ONLY";
+pub const PRIMARY_DESCRIPTOR_CONFIRMATION: &str = "OPEN SHARED DARK CORE DESCRIPTOR ONLY";
+
+#[cfg(windows)]
+pub fn inspect_descriptor(confirmation: &str) -> Result<DescriptorEvidence, Error> {
+    let shared = match confirmation {
+        DESCRIPTOR_CONFIRMATION => false,
+        PRIMARY_DESCRIPTOR_CONFIRMATION => true,
+        _ => return Err(Error::InvalidApproval),
+    };
+    let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
+    TRACKER.begin()?;
+    run_owned(|| native::inspect(shared))
 }
 
 #[cfg(windows)]
@@ -162,6 +223,10 @@ pub enum Error {
     Ambiguous,
     DescriptorMismatch,
     Contended,
+    ReservationUnavailable(io::Error),
+    DescriptorOpen(io::Error),
+    RecoveryRequired,
+    UnresolvedOperation,
     Disconnected,
     PartialTransfer,
     UnexpectedReportId,
@@ -174,6 +239,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ReservationUnavailable(e) => write!(
+                f,
+                "diagnostic mutex unavailable (Win32 code {:?})",
+                e.raw_os_error()
+            ),
+            Self::DescriptorOpen(e) => write!(
+                f,
+                "descriptor collection open failed (Win32 code {:?})",
+                e.raw_os_error()
+            ),
             Self::Os(e) => write!(
                 f,
                 "Windows HID operation failed (code {:?})",
@@ -340,6 +415,25 @@ mod native;
 mod tests {
     use super::*;
     use openperipheral_core::UsbId;
+
+    #[test]
+    fn unknown_report_ids_do_not_qualify_even_with_expected_lengths() {
+        let mut evidence = DescriptorEvidence {
+            input_bytes: 65,
+            output_bytes: 65,
+            feature_bytes: 0,
+            input_report_ids: None,
+            output_report_ids: Some(vec![0]),
+            isolated_collection: None,
+        };
+        assert!(!evidence.supports_fixed_framing());
+        evidence.input_report_ids = Some(vec![0, 1]);
+        assert!(!evidence.supports_fixed_framing());
+        evidence.input_report_ids = Some(vec![0]);
+        assert!(evidence.supports_fixed_framing());
+        evidence.input_bytes = 64;
+        assert!(!evidence.supports_fixed_framing());
+    }
 
     #[test]
     fn candidate_version_match_has_no_qualification_effect() {
