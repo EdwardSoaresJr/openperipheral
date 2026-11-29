@@ -1,0 +1,39 @@
+name: Gate A checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test inventory parsing and SetupAPI enumeration
+        shell: powershell
+        run: |
+          $null = & powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./tests/Test-Inventory.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'Windows C# compilation, OS enumeration, parser unit fixtures, sanitized export, filtering and overwrite protection passed.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify Gate A license inventory
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path LICENSE) -or !(Test-Path docs/dependency-licenses.md)) {
+            throw 'The project license and dependency inventory must both be present.'
+          }
+          $workflow = Get-Content -Raw .github/workflows/ci.yml
+          $inventory = Get-Content -Raw docs/dependency-licenses.md
+          foreach ($reference in [regex]::Matches($workflow, '(?m)^\s*- uses:\s*(\S+)')) {
+            $actionRef = $reference.Groups[1].Value
+            if ($actionRef -notmatch '^([\w./-]+)@([a-f0-9]{40})$' -or
+                !$inventory.Contains($Matches[1]) -or !$inventory.Contains($Matches[2])) {
+              throw 'Each CI action must be pinned and listed in the dependency inventory.'
+            }
+          }
+          'Gate A license inventory present. The current tree has no Rust crate or application package graph, so Rust build, rustfmt, Clippy and crate-license scans are inapplicable.' >> $env:GITHUB_STEP_SUMMARY
