@@ -4,9 +4,15 @@ The owner opened and released the wired DARK CORE RGB PRO collection from native
 
 The native success points toward an execution-environment restriction in the earlier Codex open. The precise cause remains unconfirmed. Access troubleshooting stops unless native execution fails again. Shared descriptor access supplies no ownership evidence.
 
+## Elevated primary-PC ownership result
+
+On November 28, 2026, two native elevated launcher transcripts showed one passive candidate and a clear ledger. Both stopped at the zero-desired-access, no-share descriptor `CreateFileW` with Win32 `32` (`ERROR_SHARING_VIOLATION`). The active read/write open and report submission were never reached. The ledger remained clear. The error establishes incompatible sharing on the mouse collection and does not identify the holder. The earlier shared descriptor measurements remain valid. Keep the cooling controller running and defer another active attempt until there is a documented mouse-only ownership change.
+
 ## Proposed approved experiment
 
-On native Windows, first identify competing access to the exact vendor collection. Use read-only handle inspection if needed. If iCUE owns it, use a documented mouse-only release only if it preserves cooling and the owner approves that action. Otherwise use an isolated Windows bench. Do not stop cooling services or close foreign handles. Keep alternate input available. A no-share open of the exact collection is mandatory, and failure ends the run.
+The primary PC can be used with alternate input and live iCUE fan, pump, and coolant readings. Leave the mouse wired and keep iCUE and cooling management running. Start with `bench guide` for passive discovery. The authorized experiment first opens only the exact vendor descriptor collection with zero desired access and no sharing. After final confirmation, the worker must independently acquire a read/write no-share handle to that same collection before any report can be submitted. A descriptor open or a process-name inventory alone cannot establish transport ownership. Either open failing ends the attempt.
+
+If the collection is contended, inspect the exact handle with a read-only tool if needed. Use a documented mouse-only release only with separate owner approval and evidence that cooling remains active. Do not stop iCUE or its services, close foreign handles, or change Device Memory Mode to try to release the collection. If no mouse-only release is available, stop the mouse attempt and continue passive LINK observation.
 
 After separate owner approval, use the opt-in build below from the repository root. The default build and release package keep firmware gated before device discovery. Hosted GitHub Actions also rejects the command before device discovery in the opt-in build. The hosted runner builds the opt-in binaries in a separate target directory from the executable archive.
 
@@ -22,6 +28,8 @@ reg.exe query 'HKLM\SOFTWARE\OpenPeripheral\Bench' /v DarkCoreInterruptedOperati
 ~~~
 
 The elevated console is required by the default machine registry permissions. Following any prior attempt, use recovery only after explicit clearance and confirmed terminal release.
+
+When the owner has already authorized the fixed operation, `openperipheral.exe bench firmware-approved` in a native elevated console uses the recorded `5.0.41` baseline and performs the same descriptor, grant, exclusive open, and one-report sequence without prompts. Confirm the vendor baseline and alternate input before invoking it and keep existing cooling active. This opt-in command initializes an absent ledger under the global mutex, preserves a clear marker, and refuses an unresolved marker. It cannot clear a prior attempt.
 
 ```powershell
 .\target\release\openperipheral.exe bench recover

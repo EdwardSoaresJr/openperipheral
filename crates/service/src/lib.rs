@@ -3,7 +3,7 @@ use openperipheral_core::{
     UsbId,
     inventory::{Entry, Inventory, Kind, Report},
 };
-use openperipheral_corsair::DEVICES;
+use openperipheral_corsair::{DEVICES, link};
 use serde::{Deserialize, Serialize};
 use std::io;
 
@@ -71,6 +71,36 @@ pub struct Status {
     transmission: &'static str,
     inventory: Option<serde_json::Value>,
     simulated_components: &'static [SimulatedComponent],
+    link_devices: Vec<LinkDevice>,
+}
+
+#[derive(Debug, Serialize)]
+struct LinkDevice {
+    channel: u8,
+    port: u8,
+    device_type: u8,
+    model_id: u8,
+    name: &'static str,
+    led_count: Option<u8>,
+    fan_rpm: Option<u16>,
+    pump_rpm: Option<u16>,
+    coolant_tenths_c: Option<i16>,
+}
+
+impl From<link::Device> for LinkDevice {
+    fn from(device: link::Device) -> Self {
+        Self {
+            channel: device.channel,
+            port: device.port,
+            device_type: device.type_id,
+            model_id: device.model_id,
+            name: device.name,
+            led_count: device.led_count,
+            fan_rpm: device.fan_rpm,
+            pump_rpm: device.pump_rpm,
+            coolant_tenths_c: device.coolant_tenths_c,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -193,6 +223,15 @@ impl<I: Inventory> Service<I> {
                 DEMO_COMPONENTS
             } else {
                 &[]
+            },
+            link_devices: if mode == Mode::Simulation {
+                link::demo()
+                    .expect("valid built-in LINK simulation reports")
+                    .into_iter()
+                    .map(LinkDevice::from)
+                    .collect()
+            } else {
+                Vec::new()
             },
         }
     }

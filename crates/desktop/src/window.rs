@@ -37,6 +37,13 @@ const REFRESH: usize = 200;
 const EXPORT: usize = 201;
 const SIMULATION: usize = 202;
 const THEME: usize = 203;
+const PREVIEW_COLOR: usize = 204;
+const PREVIEW_COLORS: [(&str, u32); 4] = [
+    ("Cyan", 0x00e4c410),
+    ("Lime", 0x004bdd97),
+    ("Amber", 0x0034b6ff),
+    ("Violet", 0x00eb80bc),
+];
 const BACK: u32 = 0x00f5f3f0;
 const INK: u32 = 0x00342e24;
 const DARK_BACK: u32 = 0x00221e1a;
@@ -232,6 +239,8 @@ struct App {
     export: HWND,
     simulate_button: HWND,
     theme_button: HWND,
+    preview_button: HWND,
+    preview_color: usize,
     nav: [HWND; 7],
     font: HFONT,
     large: HFONT,
@@ -271,6 +280,8 @@ impl App {
             export: null_mut(),
             simulate_button: null_mut(),
             theme_button: null_mut(),
+            preview_button: null_mut(),
+            preview_color: 0,
             nav: [null_mut(); 7],
             font: make_font(16, "Segoe UI", 400),
             large: make_font(26, "Segoe UI", 600),
@@ -327,6 +338,13 @@ impl App {
         self.export = self.control("BUTTON", "&Export JSON…", BUTTON, EXPORT, self.font);
         self.simulate_button = self.control("BUTTON", "", BUTTON, SIMULATION, self.font);
         self.theme_button = self.control("BUTTON", "", BUTTON, THEME, self.font);
+        self.preview_button = self.control(
+            "BUTTON",
+            "Next preview color",
+            BUTTON,
+            PREVIEW_COLOR,
+            self.font,
+        );
         self.notice = self.control("STATIC", "", STATIC, 7, self.font);
         // SAFETY: hwnd is the live main window; the timer only dispatches a local message.
         unsafe {
@@ -402,7 +420,16 @@ impl App {
         place(self.export, left + 110, actions, 129, 31);
         place(self.simulate_button, left + 249, actions, 163, 31);
         place(self.theme_button, 18, h - 76, 180, 32);
-        place(self.notice, left, actions + 40, span, 26);
+        place(self.preview_button, left, actions + 38, 173, 31);
+        let show_preview = self.has_lighting_preview();
+        unsafe {
+            ShowWindow(
+                self.preview_button,
+                if show_preview { SW_SHOWNA } else { SW_HIDE },
+            );
+        }
+        let offset = if show_preview { 184 } else { 0 };
+        place(self.notice, left + offset, actions + 40, span - offset, 26);
     }
 
     fn refresh(&mut self) {
@@ -453,11 +480,20 @@ impl App {
                 && self.started.elapsed() >= Duration::from_millis(500)
                 || self.started.elapsed() >= Duration::from_secs(6))
         {
+            let mut ready = self.status.as_ref().is_some_and(|s| s.inventory_available);
+            if ready && self.simulation {
+                self.command(101);
+                ready &= self.body_text().contains("Channel 13");
+                self.command(102);
+                let cooling = self.body_text();
+                ready &= cooling.contains("2270 RPM") && cooling.contains("29.1 °C");
+                self.command(103);
+                self.command(PREVIEW_COLOR);
+                ready &= self.body_text().contains("20 LEDs · Solid Lime preview");
+            }
             // SAFETY: The smoke test owns this foreground window and its queue.
             unsafe {
-                PostQuitMessage(i32::from(
-                    !self.status.as_ref().is_some_and(|s| s.inventory_available),
-                ));
+                PostQuitMessage(i32::from(!ready));
             }
         }
     }
@@ -514,6 +550,7 @@ impl App {
                 self.export,
                 self.simulate_button,
                 self.theme_button,
+                self.preview_button,
             ]) {
                 InvalidateRect(button, null(), 1);
             }
@@ -563,6 +600,19 @@ impl App {
                 &mut text_rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_HIDEPREFIX,
             );
+            if item.CtlID as usize == PREVIEW_COLOR {
+                let swatch = RECT {
+                    left: item.rcItem.right - 28,
+                    right: item.rcItem.right - 10,
+                    top: item.rcItem.top + 7,
+                    bottom: item.rcItem.bottom - 7,
+                };
+                let brush = CreateSolidBrush(PREVIEW_COLORS[self.preview_color].1);
+                if !brush.is_null() {
+                    FillRect(item.hDC, &swatch, brush);
+                    DeleteObject(brush);
+                }
+            }
             SelectObject(item.hDC, old);
             if item.itemState & ODS_FOCUS != 0 {
                 let focus = RECT {
@@ -589,9 +639,18 @@ impl App {
                     lines.push(format!("  Qualification: {}. Evidence: {}.", cap.qualification.replace('_', " "), cap.evidence.replace('_', " ")));
                     lines.push(String::new());
                 }
-                for component in &status.simulated_components {
-                    lines.push(format!("  {}  [SIMULATED]", component.model));
-                    lines.push(format!("  {}", component.details));
+                if status.link_devices.is_empty() {
+                    for component in &status.simulated_components {
+                        lines.push(format!("  {}  [SIMULATED]", component.model));
+                        lines.push(format!("  {}", component.details));
+                        lines.push(String::new());
+                    }
+                } else {
+                    lines.push("LINK DOWNSTREAM DEVICES  [SIMULATED]".into());
+                    for device in &status.link_devices {
+                        lines.push(format!("  Port {} · Channel {}   {}", device.port, device.channel, device.name));
+                        lines.push(format!("  Type {} · Model {}", device.device_type, device.model_id));
+                    }
                     lines.push(String::new());
                 }
                 if self.page == 1 && let Some(inventory) = &status.inventory {
@@ -610,8 +669,8 @@ impl App {
                 }
                 lines.join("\n")
             }
-            2 => "COOLING UNAVAILABLE\n\nPump and fan controls require verified firmware, ownership, recovery and safe operating bounds.\nExisting cooling software should remain active.".into(),
-            3 => "LIGHTING UNAVAILABLE\n\nNo physical lighting operation has been qualified for the detected device interfaces.".into(),
+            2 => self.link_page(false),
+            3 => self.link_page(true),
             4 => "PROFILES UNAVAILABLE\n\nProfile editing is disabled until profile format and device write behavior are qualified.".into(),
             5 => {
                 let mut lines = vec!["SERVICE EVENTS".to_string(), self.connection_text.clone()];
@@ -638,6 +697,72 @@ impl App {
         output.replace('\n', "\r\n")
     }
 
+    fn has_lighting_preview(&self) -> bool {
+        self.page == 3
+            && self.simulation
+            && self.status.as_ref().is_some_and(|status| {
+                status
+                    .link_devices
+                    .iter()
+                    .any(|device| device.led_count.is_some())
+            })
+    }
+
+    fn link_page(&self, lighting: bool) -> String {
+        if !self.simulation {
+            return if lighting {
+                "Physical LINK lighting is unavailable. Enter simulation to preview colors."
+            } else {
+                "Physical LINK telemetry is unavailable. Keep iCUE in control of cooling."
+            }
+            .into();
+        }
+        let Some(status) = &self.status else {
+            return "Waiting for the simulated LINK snapshot.".into();
+        };
+        let mut lines = vec![
+            if lighting {
+                "LINK LIGHTING PREVIEW  [SIMULATED]"
+            } else {
+                "LINK COOLING  [SIMULATED]"
+            }
+            .to_owned(),
+        ];
+        for device in &status.link_devices {
+            lines.push(format!(
+                "\nPort {} · Channel {}   {}",
+                device.port, device.channel, device.name
+            ));
+            if lighting {
+                lines.push(device.led_count.map_or_else(
+                    || "  LED capabilities unavailable".into(),
+                    |count| {
+                        format!(
+                            "  {count} LEDs · Solid {} preview",
+                            PREVIEW_COLORS[self.preview_color].0
+                        )
+                    },
+                ));
+            } else if let Some(rpm) = device.fan_rpm {
+                lines.push(format!("  Fan speed        {rpm} RPM"));
+            } else if device.pump_rpm.is_some() || device.coolant_tenths_c.is_some() {
+                let pump = device
+                    .pump_rpm
+                    .map_or_else(|| "Unavailable".into(), |rpm| format!("{rpm} RPM"));
+                let coolant = device.coolant_tenths_c.map_or_else(
+                    || "Unavailable".into(),
+                    |value| format!("{:.1} °C", f32::from(value) / 10.0),
+                );
+                lines.push(format!(
+                    "  Pump speed       {pump}\n  Coolant          {coolant}"
+                ));
+            } else {
+                lines.push("  Telemetry unavailable".into());
+            }
+        }
+        lines.join("\n")
+    }
+
     fn command(&mut self, id: usize) {
         self.notice_text.clear();
         match id {
@@ -660,6 +785,9 @@ impl App {
                 self.simulation = !self.simulation;
                 self.status = None;
                 self.refresh();
+            }
+            PREVIEW_COLOR if self.has_lighting_preview() => {
+                self.preview_color = (self.preview_color + 1) % PREVIEW_COLORS.len();
             }
             THEME => {
                 self.theme = self.theme.next();

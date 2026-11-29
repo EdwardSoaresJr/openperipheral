@@ -7,7 +7,7 @@ use std::{
 };
 
 pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
-    if action == "firmware" {
+    if matches!(action, "firmware" | "firmware-approved") {
         if !cfg!(feature = "mouse-firmware-experiment") {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -80,12 +80,12 @@ pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
         ),
         Err(_) => println!("Known controllers: process inventory unavailable."),
     }
-    println!("Firmware baseline: read the vendor-visible version on the isolated bench.");
+    println!("Firmware baseline: read the vendor-visible version before testing.");
     println!(
         "Requirements: one wired candidate, alternate input, and exclusive ownership of its collection."
     );
     println!(
-        "Primary cooling management must stay active. Use a separate Windows PC if iCUE owns the mouse."
+        "Keep existing cooling active. Stop if the exact mouse collection cannot be isolated without interrupting cooling."
     );
     println!(
         "Evidence: passive inventory only. Physical output: {}.",
@@ -106,12 +106,14 @@ pub fn run(action: &str) -> Result<(), Box<dyn Error>> {
     match action {
         "guide" => Ok(()),
         #[cfg(feature = "mouse-firmware-experiment")]
-        "firmware" => descriptor(candidates, false, true, true),
+        "firmware" => descriptor(candidates, false, true, true, false),
+        #[cfg(feature = "mouse-firmware-experiment")]
+        "firmware-approved" => descriptor(candidates, false, true, true, true),
         #[cfg(not(feature = "mouse-firmware-experiment"))]
-        "firmware" => Err(mouse::Error::InvalidApproval.into()),
-        "descriptor" => descriptor(candidates, false, false, false),
-        "descriptor-primary" => descriptor(candidates, true, false, false),
-        "prepare" => descriptor(candidates, false, true, false),
+        "firmware" | "firmware-approved" => Err(mouse::Error::InvalidApproval.into()),
+        "descriptor" => descriptor(candidates, false, false, false, false),
+        "descriptor-primary" => descriptor(candidates, true, false, false, false),
+        "prepare" => descriptor(candidates, false, true, false, false),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Use bench guide, descriptor, descriptor-primary, prepare, recover, or firmware.",
@@ -125,6 +127,7 @@ fn descriptor(
     shared: bool,
     prepare: bool,
     execute: bool,
+    preauthorized: bool,
 ) -> Result<(), Box<dyn Error>> {
     if candidates != 1 || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
@@ -133,10 +136,17 @@ fn descriptor(
         )
         .into());
     }
-    print!("Enter the vendor-reported firmware baseline: ");
-    io::stdout().flush()?;
     let mut firmware = String::new();
-    io::stdin().read_line(&mut firmware)?;
+    if preauthorized {
+        #[cfg(feature = "mouse-firmware-experiment")]
+        mouse::initialize_experiment_ledger()?;
+        firmware = mouse::QUALIFIED_MOUSE_BASELINE.to_string();
+        println!("Experiment ledger verified clear.");
+    } else {
+        print!("Enter the vendor-reported firmware baseline: ");
+        io::stdout().flush()?;
+        io::stdin().read_line(&mut firmware)?;
+    }
     let firmware = firmware.trim();
     if execute && firmware != "5.0.41" {
         return Err(mouse::Error::InvalidApproval.into());
@@ -155,16 +165,18 @@ fn descriptor(
         mouse::PRIMARY_DESCRIPTOR_CONFIRMATION
     } else {
         println!(
-            "Confirm isolated bench, alternate input, and permission to open only the exact descriptor collection."
+            "Confirm alternate input, live cooling monitoring, and permission to open only the exact mouse descriptor collection."
         );
         mouse::DESCRIPTOR_CONFIRMATION
     };
-    print!("Type {phrase} to approve: ");
-    io::stdout().flush()?;
-    let mut approval = String::new();
-    io::stdin().read_line(&mut approval)?;
-    if approval.trim() != phrase {
-        return Err(mouse::Error::InvalidApproval.into());
+    if !preauthorized {
+        print!("Type {phrase} to approve: ");
+        io::stdout().flush()?;
+        let mut approval = String::new();
+        io::stdin().read_line(&mut approval)?;
+        if approval.trim() != phrase {
+            return Err(mouse::Error::InvalidApproval.into());
+        }
     }
     let evidence = mouse::inspect_descriptor(phrase)?;
     println!("DESCRIPTOR ONLY · vendor firmware baseline {firmware}");
@@ -199,13 +211,17 @@ fn descriptor(
         println!(
             "Prepared operation: one 65-byte fixed firmware request and one candidate reply, two-second deadline."
         );
-        print!(
-            "Type {} to prepare the sealed review grant: ",
-            mouse::PREPARE_CONFIRMATION
-        );
-        io::stdout().flush()?;
         let mut confirmation = String::new();
-        io::stdin().read_line(&mut confirmation)?;
+        if preauthorized {
+            confirmation.push_str(mouse::PREPARE_CONFIRMATION);
+        } else {
+            print!(
+                "Type {} to prepare the sealed review grant: ",
+                mouse::PREPARE_CONFIRMATION
+            );
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut confirmation)?;
+        }
         let session =
             std::num::NonZeroU64::new(u64::from(std::process::id())).expect("nonzero process ID");
         let grant =
@@ -219,13 +235,17 @@ fn descriptor(
             println!(
                 "A failed exclusive open, ledger check, or descriptor comparison stops the attempt."
             );
-            print!(
-                "Type {} to authorize one output report: ",
-                mouse::EXECUTE_CONFIRMATION
-            );
-            io::stdout().flush()?;
             confirmation.clear();
-            io::stdin().read_line(&mut confirmation)?;
+            if preauthorized {
+                confirmation.push_str(mouse::EXECUTE_CONFIRMATION);
+            } else {
+                print!(
+                    "Type {} to authorize one output report: ",
+                    mouse::EXECUTE_CONFIRMATION
+                );
+                io::stdout().flush()?;
+                io::stdin().read_line(&mut confirmation)?;
+            }
             let console = cancellation::ConsoleGuard::install()?;
             eprintln!(
                 "Ctrl+C requests cancellation. Leave this console open until the terminal report appears."

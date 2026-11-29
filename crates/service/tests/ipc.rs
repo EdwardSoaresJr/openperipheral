@@ -28,6 +28,11 @@ fn foreground_ipc_round_trip() {
     );
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[0]["status"]["mode"], "simulation");
+    let devices = &replies[0]["status"]["link_devices"];
+    assert_eq!(devices[0]["fan_rpm"], 820);
+    assert_eq!(devices[2]["pump_rpm"], 2270);
+    assert_eq!(devices[2]["coolant_tenths_c"], 291);
+    assert_eq!(devices[2]["led_count"], 20);
     assert_eq!(replies[1]["event"]["code"], "unsupported_version");
 }
 

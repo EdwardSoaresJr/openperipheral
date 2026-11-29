@@ -4,6 +4,8 @@ use openperipheral_core::{Firmware, HidIdentity, UsbId};
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod link;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Link,
@@ -24,6 +26,7 @@ pub enum Capability {
     Topology,
     Rpm,
     Temperature,
+    Rgb,
 }
 
 pub const DEVICES: &[DeviceDefinition] = &[
@@ -44,6 +47,7 @@ pub const DEVICES: &[DeviceDefinition] = &[
             Capability::Topology,
             Capability::Rpm,
             Capability::Temperature,
+            Capability::Rgb,
         ],
     },
     DeviceDefinition {
