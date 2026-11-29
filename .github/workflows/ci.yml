@@ -1,0 +1,19 @@
+name: Gate A checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test inventory parsing and SetupAPI enumeration
+        shell: powershell
+        run: ./tests/Test-Inventory.ps1
