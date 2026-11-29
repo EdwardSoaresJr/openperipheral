@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use openperipheral_core::{
     UsbId,
-    inventory::{Entry, Inventory, Kind},
+    inventory::{Entry, Inventory, Kind, Report},
 };
 use openperipheral_corsair::DEVICES;
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,27 @@ pub struct Status {
     inventory_count: usize,
     capabilities: Vec<CapabilityStatus>,
     events: Vec<DiagnosticEvent>,
+    hardware_session: &'static str,
+    inventory: Option<serde_json::Value>,
+    simulated_components: &'static [SimulatedComponent],
 }
+
+#[derive(Debug, Serialize)]
+struct SimulatedComponent {
+    model: &'static str,
+    details: &'static str,
+}
+
+const DEMO_COMPONENTS: &[SimulatedComponent] = &[
+    SimulatedComponent {
+        model: "iCUE LINK RX RGB fans",
+        details: "Two downstream fans · demo RPM 820 and 850",
+    },
+    SimulatedComponent {
+        model: "iCUE LINK TITAN 240 RX",
+        details: "Downstream cooler · demo coolant temperature 29.1 °C",
+    },
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +165,16 @@ impl<I: Inventory> Service<I> {
             inventory_count: entries.len(),
             capabilities,
             events,
+            hardware_session: openperipheral_windows::mouse::session_phase().label(),
+            inventory: result.as_ref().ok().map(|entries| {
+                serde_json::to_value(Report::new(entries, None))
+                    .expect("inventory serializes to JSON")
+            }),
+            simulated_components: if mode == Mode::Simulation {
+                DEMO_COMPONENTS
+            } else {
+                &[]
+            },
         }
     }
 
@@ -176,18 +206,24 @@ impl<I: Inventory> Service<I> {
 pub struct MockInventory;
 impl Inventory for MockInventory {
     fn enumerate(&self) -> io::Result<Vec<Entry>> {
-        Ok(vec![Entry {
-            kind: Kind::Hid,
-            id: Some(UsbId {
-                vendor: 0x1b1c,
-                product: 0x1b80,
-            }),
-            interface: Some(1),
-            collection: None,
-            usage: Some((0xff42, 1)),
-            revision: None,
-            description: None,
-        }])
+        Ok(DEVICES
+            .iter()
+            .map(|device| {
+                let id = device.identity;
+                Entry {
+                    kind: Kind::Hid,
+                    id: Some(UsbId {
+                        vendor: id.usb.vendor,
+                        product: id.usb.product,
+                    }),
+                    interface: Some(id.interface),
+                    collection: None,
+                    usage: Some((id.usage_page, id.usage_id)),
+                    revision: None,
+                    description: None,
+                }
+            })
+            .collect())
     }
 }
 

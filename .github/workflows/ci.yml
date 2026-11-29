@@ -80,6 +80,31 @@ jobs:
           "$sum  openperipheral.exe" | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
           "Release SHA-256: $sum" >> $env:GITHUB_STEP_SUMMARY
           Write-Host "Release SHA-256: $sum"
+      - name: Verify offline desktop launch and service restart
+        shell: pwsh
+        run: |
+          $desktop = (Resolve-Path target/release/openperipheral-desktop.exe).Path
+          $service = (Resolve-Path target/release/openperipheral-service.exe).Path
+          $rules = @()
+          try {
+            foreach ($exe in @($desktop, $service)) {
+              $rule = 'OpenPeripheral-Desktop-CI-' + [guid]::NewGuid().ToString()
+              New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Program $exe -ErrorAction Stop | Out-Null
+              $rules += $rule
+            }
+            foreach ($launch in @('--ipc-smoke', '--smoke-window --light', '--smoke-window --simulate --dark')) {
+              $process = Start-Process -FilePath $desktop -ArgumentList $launch -PassThru
+              if (!$process.WaitForExit(20000)) { $process.Kill(); throw "Desktop timed out: $launch" }
+              if ($process.ExitCode -ne 0) { throw "Desktop failed: $launch ($($process.ExitCode))" }
+            }
+          } finally {
+            foreach ($rule in $rules) { Remove-NetFirewallRule -Name $rule -ErrorAction Stop }
+          }
+          $hashes = Get-ChildItem target/release -File -Filter 'openperipheral*.exe' |
+            Sort-Object Name | ForEach-Object {
+              "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+            }
+          $hashes | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: openperipheral-windows-x64-msvc
@@ -87,10 +112,12 @@ jobs:
           path: |
             target/release/openperipheral.exe
             target/release/openperipheral-service.exe
+            target/release/openperipheral-desktop.exe
             target/release/SHA256SUMS.txt
             target/release/third-party-licenses
             LICENSE
             THIRD_PARTY.md
+            docs/desktop-windows.md
       - name: Verify a vendored source rebuild with an empty Cargo cache
         shell: pwsh
         run: |
