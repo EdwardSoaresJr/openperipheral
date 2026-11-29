@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Candidate response codecs. There is no hardware backend or request encoder.
 use openperipheral_core::{Firmware, HidIdentity, UsbId};
+use std::borrow::Cow;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,21 +116,58 @@ pub fn firmware(layout: Layout, family: Family, bytes: &[u8]) -> Result<Firmware
     })
 }
 
-fn link_payload(layout: Layout, bytes: &[u8], expected: [u8; 2]) -> Result<(u8, &[u8]), Error> {
-    qualified(layout)?;
-    // One upstream buffer, or one bounded continuation with its four-byte header removed.
-    match bytes.len() {
-        512 | 1020 => {}
-        0..512 => return Err(Error::Truncated),
-        _ => return Err(Error::BadLength),
+#[derive(Clone, Copy)]
+pub struct LinkReports<'a> {
+    pub first: &'a [u8],
+    pub continuation: Option<&'a [u8]>,
+}
+
+impl<'a> From<&'a [u8]> for LinkReports<'a> {
+    fn from(first: &'a [u8]) -> Self {
+        Self {
+            first,
+            continuation: None,
+        }
     }
+}
+
+fn link_payload<'a>(
+    layout: Layout,
+    reports: LinkReports<'a>,
+    expected: [u8; 2],
+) -> Result<(u8, Cow<'a, [u8]>), Error> {
+    qualified(layout)?;
+    fn check_size(bytes: &[u8]) -> Result<(), Error> {
+        match bytes.len() {
+            512 => Ok(()),
+            0..512 => Err(Error::Truncated),
+            _ => Err(Error::BadLength),
+        }
+    }
+    let bytes = reports.first;
+    check_size(bytes)?;
     if bytes[3] != 0 {
         return Err(Error::Status(bytes[3]));
     }
     if bytes[4..6] != expected {
         return Err(Error::UnexpectedType);
     }
-    Ok((bytes[6], &bytes[7..]))
+    let tail = &bytes[7..];
+    let payload = if let Some(next) = reports.continuation {
+        check_size(next)?;
+        // Matching opaque header bytes is a conservative fixture hypothesis.
+        // It provides no transaction correlation claim for an actual LINK hub.
+        if next[..4] != bytes[..4] || next == bytes {
+            return Err(Error::UnexpectedType);
+        }
+        let mut joined = Vec::with_capacity(1013);
+        joined.extend_from_slice(tail);
+        joined.extend_from_slice(&next[4..]);
+        Cow::Owned(joined)
+    } else {
+        Cow::Borrowed(tail)
+    };
+    Ok((bytes[6], payload))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +178,12 @@ pub struct Channel {
 }
 
 pub fn topology(layout: Layout, bytes: &[u8]) -> Result<Vec<Channel>, Error> {
-    let (slots, mut data) = link_payload(layout, bytes, [0x21, 0])?;
+    topology_reports(layout, bytes.into())
+}
+
+pub fn topology_reports(layout: Layout, reports: LinkReports<'_>) -> Result<Vec<Channel>, Error> {
+    let (slots, payload) = link_payload(layout, reports, [0x21, 0])?;
+    let mut data = payload.as_ref();
     let mut channels = Vec::new();
     for index in 1..=slots {
         let header = data.get(..8).ok_or(Error::Truncated)?;
@@ -164,6 +207,14 @@ pub enum Reading {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sample {
+    Available(Reading),
+    Unavailable,
+    InvalidStatus(u8),
+    InvalidValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensor {
     Speed,
     Temperature,
@@ -174,12 +225,21 @@ pub fn telemetry(
     sensor: Sensor,
     bytes: &[u8],
     channels: &[Channel],
-) -> Result<Vec<(Channel, Reading)>, Error> {
+) -> Result<Vec<(Channel, Sample)>, Error> {
+    telemetry_reports(layout, sensor, bytes.into(), channels)
+}
+
+pub fn telemetry_reports(
+    layout: Layout,
+    sensor: Sensor,
+    reports: LinkReports<'_>,
+    channels: &[Channel],
+) -> Result<Vec<(Channel, Sample)>, Error> {
     let typ = match sensor {
         Sensor::Speed => [0x25, 0],
         Sensor::Temperature => [0x10, 0],
     };
-    let (count, payload) = link_payload(layout, bytes, typ)?;
+    let (count, payload) = link_payload(layout, reports, typ)?;
     let data = payload
         .get(..usize::from(count) * 3)
         .ok_or(Error::Truncated)?;
@@ -195,17 +255,24 @@ pub fn telemetry(
     }
     let mut readings = Vec::new();
     for (index, row) in data.as_chunks::<3>().0.iter().enumerate() {
-        if row[0] > 1 {
-            return Err(Error::Status(row[0]));
-        }
-        if index == 0 || row[0] == 1 {
+        if index == 0 {
             continue;
         }
-        let channel = mapping[index].ok_or(Error::ChannelMapping)?;
+        let Some(channel) = mapping[index] else {
+            if row[0] == 1 {
+                continue;
+            }
+            return Err(Error::ChannelMapping);
+        };
         let value = i16::from_le_bytes([row[1], row[2]]);
-        let reading = match sensor {
-            Sensor::Speed => Reading::Rpm(u16::try_from(value).map_err(|_| Error::ChannelMapping)?),
-            Sensor::Temperature => Reading::CelsiusTenths(value),
+        let reading = match (row[0], sensor) {
+            (1, _) => Sample::Unavailable,
+            (0, Sensor::Speed) => match u16::try_from(value) {
+                Ok(rpm) => Sample::Available(Reading::Rpm(rpm)),
+                Err(_) => Sample::InvalidValue,
+            },
+            (0, Sensor::Temperature) => Sample::Available(Reading::CelsiusTenths(value)),
+            (status, _) => Sample::InvalidStatus(status),
         };
         readings.push((channel, reading));
     }
@@ -269,7 +336,7 @@ mod tests {
         };
         assert_eq!(
             telemetry(LAYOUT, Sensor::Speed, &bytes, &[fan]).unwrap(),
-            vec![(fan, Reading::Rpm(1400))]
+            vec![(fan, Sample::Available(Reading::Rpm(1400)))]
         );
         assert_eq!(
             telemetry(LAYOUT, Sensor::Speed, &bytes, &[fan, fan]),
@@ -287,12 +354,45 @@ mod tests {
         bytes[11..13].copy_from_slice(&285_i16.to_le_bytes());
         assert_eq!(
             telemetry(LAYOUT, Sensor::Temperature, &bytes, &[fan]).unwrap(),
-            vec![(fan, Reading::CelsiusTenths(285))]
+            vec![(fan, Sample::Available(Reading::CelsiusTenths(285)))]
         );
         bytes[10] = 8;
         assert_eq!(
             telemetry(LAYOUT, Sensor::Temperature, &bytes, &[fan]),
-            Err(Error::Status(8))
+            Ok(vec![(fan, Sample::InvalidStatus(8))])
         );
+        bytes[10] = 1;
+        assert_eq!(
+            telemetry(LAYOUT, Sensor::Temperature, &bytes, &[fan]),
+            Ok(vec![(fan, Sample::Unavailable)])
+        );
+    }
+
+    #[test]
+    fn multipart_validates_each_raw_report_before_assembly() {
+        let mut first = [0; 512];
+        first[4] = 0x21;
+        first[6] = 1;
+        let mut next = [0; 512];
+        next[0] = 1;
+        let reports = |next| LinkReports {
+            first: &first,
+            continuation: Some(next),
+        };
+        assert_eq!(
+            topology_reports(LAYOUT, reports(&next)),
+            Err(Error::UnexpectedType)
+        );
+        assert_eq!(
+            topology_reports(LAYOUT, reports(&next[..511])),
+            Err(Error::Truncated)
+        );
+        let valid_next = [0; 512];
+        assert_eq!(topology_reports(LAYOUT, reports(&valid_next)), Ok(vec![]));
+        assert_eq!(
+            topology_reports(Layout::Unqualified, reports(&valid_next)),
+            Err(Error::UnknownFirmware)
+        );
+        assert_eq!(topology(LAYOUT, &[0; 1020]), Err(Error::BadLength));
     }
 }

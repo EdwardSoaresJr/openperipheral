@@ -37,3 +37,10 @@ Run parity while the devices are stable and the existing cooling controller is r
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\Test-NativeParity.ps1 -Executable .\target\release\openperipheral.exe
 ```
+
+## Offline distribution
+
+- **Execution.** The release CLI runs independently of the service and Rust toolchain. CI runs the CLI smoke checks with outbound network blocked for the executable.
+- **Installation.** The diagnostic is portable. Transfer and verify the artifact and included notices. No service installer is provided. To prepare a new development system offline, separately stage an official Visual Studio C++/SDK offline layout and the pinned Rust MSVC toolchain under their distribution terms.
+- **Cached build.** A prepared machine can fetch once with `cargo fetch --locked`, then run `cargo build --workspace --locked --offline` from the existing Cargo cache.
+- **Vendored source.** From a connected or prepared machine, populate the locked cache and run `./tools/New-OfflineSource.ps1 -Destination ./target/offline-source`. The script exports committed source, the lockfile, every locked crate with its notices and Cargo checksum metadata, and a relative source-replacement config. Transfer the directory including hidden files. Run `cargo build --workspace --locked --offline` in the transferred tree on a machine with the toolchain already installed. CI verifies this with an empty Cargo cache and separate build output. The bundle does not include installers or compiler binaries.

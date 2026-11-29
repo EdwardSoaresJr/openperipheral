@@ -2,6 +2,8 @@
 use openperipheral_core::inventory::{Entry, Inventory};
 use std::io;
 
+pub mod mouse;
+
 pub struct WindowsInventory;
 
 impl Inventory for WindowsInventory {
@@ -60,6 +62,13 @@ mod setup {
         dev_inst: u32,
         reserved: usize,
     }
+    #[repr(C)]
+    struct InterfaceInfo {
+        size: u32,
+        class: Guid,
+        flags: u32,
+        reserved: usize,
+    }
     type Handle = *mut c_void;
     #[link(name = "setupapi")]
     unsafe extern "system" {
@@ -71,6 +80,21 @@ mod setup {
         ) -> Handle;
         fn SetupDiEnumDeviceInfo(set: Handle, index: u32, data: *mut DeviceInfo) -> i32;
         fn SetupDiDestroyDeviceInfoList(set: Handle) -> i32;
+        fn SetupDiEnumDeviceInterfaces(
+            set: Handle,
+            device: *const DeviceInfo,
+            class: *const Guid,
+            index: u32,
+            interface: *mut InterfaceInfo,
+        ) -> i32;
+        fn SetupDiGetDeviceInterfaceDetailW(
+            set: Handle,
+            interface: *mut InterfaceInfo,
+            detail: *mut c_void,
+            size: u32,
+            required: *mut u32,
+            device: *mut DeviceInfo,
+        ) -> i32;
         fn SetupDiGetDeviceRegistryPropertyW(
             set: Handle,
             data: *mut DeviceInfo,
@@ -90,6 +114,108 @@ mod setup {
             required: *mut u32,
             flags: u32,
         ) -> i32;
+    }
+
+    // Device paths are kept inside the transport boundary and never included in diagnostics.
+    pub(super) fn mouse_path() -> Result<Vec<u16>, crate::mouse::Error> {
+        const DETAIL_SIZE: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
+        let os = || crate::mouse::Error::Os(io::Error::last_os_error());
+        // SAFETY: The HID interface GUID is valid; remaining optional pointers are null.
+        let handle = unsafe { SetupDiGetClassDevsW(&HID, null(), null_mut(), 2 | 16) };
+        if handle as isize == -1 {
+            return Err(os());
+        }
+        let set = Set(handle);
+        let mut candidates = Vec::new();
+        for index in 0..u32::MAX {
+            // SAFETY: FFI records contain integer fields and allow zero initialization.
+            let mut interface: InterfaceInfo = unsafe { zeroed() };
+            interface.size = size_of::<InterfaceInfo>() as u32;
+            // SAFETY: The information set and interface record are live.
+            if unsafe { SetupDiEnumDeviceInterfaces(set.0, null(), &HID, index, &mut interface) }
+                == 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(259) {
+                    break;
+                }
+                return Err(crate::mouse::Error::Os(error));
+            }
+            let mut required = 0;
+            // SAFETY: This documented sizing call supplies no output buffer.
+            let ok = unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    set.0,
+                    &mut interface,
+                    null_mut(),
+                    0,
+                    &mut required,
+                    null_mut(),
+                )
+            };
+            if ok != 0
+                || io::Error::last_os_error().raw_os_error() != Some(122)
+                || !(DETAIL_SIZE..=65536).contains(&required)
+                || required % 2 != 0
+            {
+                return Err(crate::mouse::Error::DescriptorMismatch);
+            }
+            let mut detail = vec![0u32; (required as usize).div_ceil(4)];
+            detail[0] = DETAIL_SIZE;
+            // SAFETY: DeviceInfo may be zeroed and receives its required structure size.
+            let mut device: DeviceInfo = unsafe { zeroed() };
+            device.size = size_of::<DeviceInfo>() as u32;
+            // SAFETY: The aligned allocation covers the requested byte count.
+            if unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    set.0,
+                    &mut interface,
+                    detail.as_mut_ptr().cast(),
+                    required,
+                    null_mut(),
+                    &mut device,
+                )
+            } == 0
+            {
+                return Err(os());
+            }
+            let mut read = |key| {
+                strings(7, |ty, buffer, size, needed| {
+                    // SAFETY: The installed device record and property buffers are live.
+                    unsafe {
+                        SetupDiGetDeviceRegistryPropertyW(
+                            set.0,
+                            &mut device,
+                            key,
+                            ty,
+                            buffer,
+                            size,
+                            needed,
+                        )
+                    }
+                })
+                .map_err(crate::mouse::Error::Os)
+            };
+            let mut ids = read(1)?;
+            ids.extend(read(2)?);
+            let entry = parse(Kind::Hid, &ids, None);
+            if crate::mouse::matches_mouse(&entry) {
+                // SAFETY: DevicePath starts at byte offset 4 within this Windows record.
+                let path = unsafe {
+                    std::slice::from_raw_parts(
+                        detail.as_ptr().add(1).cast::<u16>(),
+                        (required as usize - 4) / 2,
+                    )
+                };
+                let end = path
+                    .iter()
+                    .position(|c| *c == 0)
+                    .filter(|end| *end != 0)
+                    .ok_or(crate::mouse::Error::DescriptorMismatch)?;
+                candidates.push((entry, path[..=end].to_vec()));
+            }
+        }
+        crate::mouse::unique(candidates)
     }
     struct Set(Handle);
     impl Drop for Set {

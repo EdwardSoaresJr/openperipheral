@@ -2,6 +2,8 @@
 
 The registry maps the passively observed LINK System Hub and wired DARK CORE RGB PRO to candidate interfaces. Firmware and protocol capability remain unqualified. The Rust codecs require an explicit synthetic layout and reject an unqualified layout. The simulator is the sole transaction backend. The Windows adapter returns OS metadata using SetupAPI and holds no device communication handle.
 
+Gate C adds a separately [gated Windows HID candidate path](../adr/0003-windows-hid-service.md) and now requires raw fixture reports to be validated before multipart assembly. The Gate B framing and parser evidence below remains historical.
+
 | Field or rule | Pinned source and implementation notes |
 | --- | --- |
 | VID/PID and interface | [OpenLinkHub registry](https://github.com/jurkovic-nikola/OpenLinkHub/blob/5cf1722f23dfb2d38b04d8e7bd5301e60bc51526/src/devices/devices.go), plus [passive Windows evidence](../compatibility.md). HID usage tuples come from Windows inventory. |

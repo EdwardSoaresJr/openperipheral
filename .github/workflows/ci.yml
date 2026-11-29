@@ -55,7 +55,7 @@ jobs:
       - name: Unit, integration, protocol and simulation tests
         run: cargo test --workspace --locked --offline
       - name: Build release executable offline
-        run: cargo build --release --locked --offline -p openperipheral-cli
+        run: cargo build --release --locked --offline --workspace
       - name: Verify release with outbound network blocked
         shell: pwsh
         run: |
@@ -86,7 +86,29 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/openperipheral.exe
+            target/release/openperipheral-service.exe
             target/release/SHA256SUMS.txt
             target/release/third-party-licenses
             LICENSE
             THIRD_PARTY.md
+      - name: Verify a vendored source rebuild with an empty Cargo cache
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP openperipheral-vendored
+          ./tools/New-OfflineSource.ps1 -Destination $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP openperipheral-empty-cargo
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP openperipheral-vendored-target
+          Push-Location $source
+          try {
+            cargo build --workspace --locked --offline
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openperipheral-vendored-source
+          if-no-files-found: error
+          include-hidden-files: true
+          path: ${{ runner.temp }}/openperipheral-vendored

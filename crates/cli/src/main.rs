@@ -158,7 +158,7 @@ fn simulate() -> Result<(), Box<dyn Error>> {
         .map(|(i, bytes)| {
             Ok((
                 Reply {
-                    transaction: i as u64 + 1,
+                    simulation_transaction: i as u64 + 1,
                     part: 0,
                     final_part: true,
                     age: Duration::ZERO,

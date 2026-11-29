@@ -22,6 +22,8 @@ For an owner handoff, share the JSON after reviewing it. Separately note the mou
 
 The Gate B Rust CLI and workspace are documented in the [Windows development guide](docs/development-windows.md). The [offline codec notes](docs/protocols/gate-b-codecs.md) record provenance and physical-test boundaries. The PowerShell bootstrap remains available.
 
+Gate C adds a [foreground status service and gated Windows HID adapter](docs/adr/0003-windows-hid-service.md). The [DARK CORE bench procedure](docs/protocols/gate-c-dark-core-bench.md) requires separate approval before any physical exchange.
+
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md).

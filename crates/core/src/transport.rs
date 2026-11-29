@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     fmt,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,8 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Reply {
-    pub transaction: u64,
+    /// Simulator metadata only. Neither Corsair protocol currently supplies this on the wire.
+    pub simulation_transaction: u64,
     pub part: usize,
     pub final_part: bool,
     pub age: Duration,
@@ -88,12 +89,15 @@ impl<T: Transport> Session<T> {
     }
 
     fn receive(&mut self, limits: Limits, cancel: &AtomicBool) -> Result<Vec<u8>, Error> {
-        let mut remaining = limits.timeout;
+        let start = Instant::now();
+        let mut scripted_elapsed = Duration::ZERO;
         let mut bytes = Vec::new();
         for part in 0..limits.max_parts {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
+            let elapsed = start.elapsed().max(scripted_elapsed);
+            let remaining = limits.timeout.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return Err(Error::Timeout);
             }
@@ -101,8 +105,11 @@ impl<T: Transport> Session<T> {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            remaining = remaining.checked_sub(delay).ok_or(Error::Timeout)?;
-            if reply.transaction != self.generation || reply.part > part {
+            scripted_elapsed = scripted_elapsed.saturating_add(delay);
+            if start.elapsed().max(scripted_elapsed) >= limits.timeout {
+                return Err(Error::Timeout);
+            }
+            if reply.simulation_transaction != self.generation || reply.part > part {
                 return Err(Error::UnexpectedResponse);
             }
             if reply.part < part {
@@ -156,7 +163,7 @@ mod tests {
     use super::*;
     fn reply(part: usize, last: bool) -> Reply {
         Reply {
-            transaction: 1,
+            simulation_transaction: 1,
             part,
             final_part: last,
             age: Duration::ZERO,
@@ -207,7 +214,7 @@ mod tests {
         let mut stale = reply(0, true);
         stale.age = Duration::from_millis(6);
         let mut unmatched = reply(0, true);
-        unmatched.transaction = 2;
+        unmatched.simulation_transaction = 2;
         for (event, error) in [
             ((reply(0, true), Duration::from_millis(21)), Error::Timeout),
             ((stale, Duration::ZERO), Error::StaleTelemetry),
@@ -218,5 +225,25 @@ mod tests {
                 Err(error)
             );
         }
+    }
+
+    #[test]
+    fn wall_time_rejects_backend_that_reports_zero_delay() {
+        struct Late;
+        impl Transport for Late {
+            fn next(
+                &mut self,
+                _: u64,
+                _: Duration,
+                _: &AtomicBool,
+            ) -> Result<(Reply, Duration), Error> {
+                std::thread::sleep(Duration::from_millis(25));
+                Ok((reply(0, true), Duration::ZERO))
+            }
+        }
+        assert_eq!(
+            Session::new(Late).transact(limits(), &AtomicBool::new(false)),
+            Err(Error::Timeout)
+        );
     }
 }
