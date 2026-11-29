@@ -26,6 +26,8 @@ Gate C adds a [foreground status service and gated Windows HID adapter](docs/adr
 
 The [Windows desktop development build](docs/desktop-windows.md) includes passive inventory, diagnostics and a service-backed simulation. The [desktop decision](docs/adr/0004-windows-desktop.md) records the framework tradeoffs.
 
+Use `openperipheral.exe bench guide` for the passive owner checklist. The [Gate E bench procedure](docs/protocols/gate-e-qualification.md) distinguishes separately approved descriptor access from the gated firmware experiment. See the [developer preview draft](docs/preview-v0.1.0-alpha.1.md) for current capability limits.
+
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md).

@@ -23,6 +23,76 @@ pub fn session_phase() -> Phase {
     TRACKER.phase()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transmission {
+    NotAttempted,
+    Uncertain,
+    Completed,
+}
+
+static TRANSMISSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn transmission() -> Transmission {
+    match TRANSMISSION.load(Ordering::Acquire) {
+        1 => Transmission::Uncertain,
+        2 => Transmission::Completed,
+        _ => Transmission::NotAttempted,
+    }
+}
+
+impl Transmission {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "not_attempted",
+            Self::Uncertain => "attempted_completion_uncertain",
+            Self::Completed => "output_completed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DescriptorEvidence {
+    pub input_bytes: u16,
+    pub output_bytes: u16,
+    pub feature_bytes: u16,
+    pub input_report_ids: Option<Vec<u8>>,
+    pub output_report_ids: Option<Vec<u8>>,
+}
+
+pub const DESCRIPTOR_CONFIRMATION: &str = "OPEN DARK CORE DESCRIPTOR ONLY";
+
+#[cfg(windows)]
+pub fn inspect_descriptor(confirmation: &str) -> Result<DescriptorEvidence, Error> {
+    if confirmation != DESCRIPTOR_CONFIRMATION {
+        return Err(Error::InvalidApproval);
+    }
+    let _caller = CALLER.try_lock().map_err(|_| Error::Contended)?;
+    TRACKER.begin()?;
+    run_owned(native::inspect)
+}
+
+#[cfg(windows)]
+fn run_owned<T>(job: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let lease = match native::ProcessLease::acquire() {
+        Ok(lease) => lease,
+        Err(error) => {
+            TRACKER.released();
+            return Err(error);
+        }
+    };
+    let result = TRACKER.run(job);
+    // Unknown worker state keeps the cross-process reservation until process exit.
+    if matches!(result, Err(Error::WorkerFailed)) {
+        // A Windows mutex is thread-owned. Preserve the reservation on this
+        // thread instead of unwinding into an abandoned mutex.
+        loop {
+            std::thread::park();
+        }
+    }
+    drop(lease);
+    result
+}
+
 const TARGET: HidIdentity = HidIdentity {
     usb: UsbId {
         vendor: 0x1b1c,
@@ -70,6 +140,20 @@ impl PhysicalApproval {
 pub struct CandidateReply {
     pub normalized: [u8; LENGTH - 1],
     pub expected_firmware: Firmware,
+}
+
+impl CandidateReply {
+    /// Upstream field interpretation for evidence review only.
+    pub fn candidate_version(&self) -> Firmware {
+        Firmware {
+            major: self.normalized[3],
+            minor: self.normalized[4],
+            build: u16::from_le_bytes([self.normalized[5], self.normalized[6]]),
+        }
+    }
+    pub fn matches_baseline(&self) -> bool {
+        self.candidate_version() == self.expected_firmware
+    }
 }
 
 #[derive(Debug)]
@@ -198,16 +282,18 @@ pub fn exchange_firmware_candidate(
     let worker_stop = Arc::clone(&stop);
     let (send, receive) = mpsc::sync_channel(1);
     TRACKER.begin()?;
+    TRANSMISSION.store(0, Ordering::Release);
     if let Err(error) = std::thread::Builder::new()
         .name("openperipheral-hid-once".into())
         .spawn(move || {
             let expected_firmware = approval.qualified_firmware;
-            let reply = TRACKER
-                .run(|| native::exchange(deadline, &worker_stop, &approval.collection))
-                .map(|normalized| CandidateReply {
-                    normalized,
-                    expected_firmware,
-                });
+            let reply =
+                run_owned(|| native::exchange(deadline, &worker_stop, &approval.collection)).map(
+                    |normalized| CandidateReply {
+                        normalized,
+                        expected_firmware,
+                    },
+                );
             let _ = send.send(reply);
         })
     {
@@ -254,6 +340,32 @@ mod native;
 mod tests {
     use super::*;
     use openperipheral_core::UsbId;
+
+    #[test]
+    fn candidate_version_match_has_no_qualification_effect() {
+        let mut data = [0; LENGTH - 1];
+        data[3..7].copy_from_slice(&[1, 2, 3, 0]);
+        let reply = CandidateReply {
+            normalized: data,
+            expected_firmware: Firmware {
+                major: 1,
+                minor: 2,
+                build: 3,
+            },
+        };
+        assert!(reply.matches_baseline());
+        assert_eq!(transmission(), Transmission::NotAttempted);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wrong_confirmation_never_enters_descriptor_session() {
+        assert!(matches!(
+            inspect_descriptor("yes"),
+            Err(Error::InvalidApproval)
+        ));
+        assert_eq!(transmission(), Transmission::NotAttempted);
+    }
 
     #[test]
     fn grant_rejects_expired_wrong_session_and_multiple_transactions() {

@@ -56,6 +56,33 @@ enum Theme {
 }
 
 impl Theme {
+    fn preferences_path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("OpenPeripheral")
+                .join("appearance-v1.txt")
+        })
+    }
+    fn load(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path).as_deref() {
+            Ok("Dark") => Self::Dark,
+            Ok("Light") => Self::Light,
+            _ => Self::System,
+        }
+    }
+    fn save(self, path: &std::path::Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing settings directory"))?;
+        std::fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!("appearance-{}.tmp", std::process::id()));
+        std::fs::write(&temporary, self.label())?;
+        let result = std::fs::rename(&temporary, path);
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
+    }
     fn dark(self) -> bool {
         match self {
             Self::Dark => true,
@@ -559,7 +586,7 @@ impl App {
                 if !status.inventory_available { lines.push("Windows inventory is currently unavailable.".into()); }
                 for cap in &status.capabilities {
                     lines.push(format!("  {:<29}  {}", cap.family, if cap.candidate_hid_present { "Candidate interface present" } else { "Candidate interface absent" }));
-                    lines.push(format!("  Evidence: {}. Physical control capabilities remain unqualified.", cap.evidence.replace('_', " ")));
+                    lines.push(format!("  Qualification: {}. Evidence: {}.", cap.qualification.replace('_', " "), cap.evidence.replace('_', " ")));
                     lines.push(String::new());
                 }
                 for component in &status.simulated_components {
@@ -590,6 +617,12 @@ impl App {
                 let mut lines = vec!["SERVICE EVENTS".to_string(), self.connection_text.clone()];
                 if let Some(status) = &self.status {
                     lines.push(format!("Hardware session: {}", status.hardware_session));
+                    lines.push(format!("Output transmission: {}", status.transmission.replace('_', " ")));
+                    lines.push("Detected and candidate describe passive evidence only.".into());
+                    lines.push("Experimentally observed and verified capabilities require separate physical evidence.".into());
+                    if status.hardware_session == "quarantined" {
+                        lines.push("Do not retry. Wait for terminal completion and review the bench recovery procedure.".into());
+                    }
                     lines.extend(status.events.iter().map(|event| format!("{} · {}", event.code, event.mode)));
                     if status.events.is_empty() { lines.push("No diagnostic event in the current snapshot.".into()); }
                 }
@@ -599,7 +632,7 @@ impl App {
                 }
                 lines.join("\n")
             }
-            _ => format!("APPEARANCE\n\nCurrent: {}. Select Appearance to cycle System, Dark, and Light.\nAppearance applies to this session.\n\nABOUT\n\nOpenPeripheral {}\nA local desktop for passive inventory and clearly marked simulation.\nCompanion protocol: IPC v1. Service lifetime is managed by this window.\n\nLICENSE\n\nGPL-3.0-only. See LICENSE and third-party-licenses in the distribution.\nSource: github.com/EdwardSoaresJr/openperipheral",
+            _ => format!("APPEARANCE\n\nCurrent: {}. Select Appearance to cycle System, Dark, and Light.\nThe preference is stored locally for your Windows user.\n\nABOUT\n\nOpenPeripheral {}\nA local desktop for passive inventory and clearly marked simulation.\nCompanion protocol: IPC v1. Service lifetime is managed by this window.\n\nLICENSE\n\nGPL-3.0-only. See LICENSE and third-party-licenses in the distribution.\nSource: github.com/EdwardSoaresJr/openperipheral",
                 self.theme.label(), env!("CARGO_PKG_VERSION")),
         };
         output.replace('\n', "\r\n")
@@ -631,6 +664,11 @@ impl App {
             THEME => {
                 self.theme = self.theme.next();
                 self.palette = Palette::new(self.theme.dark());
+                if Theme::preferences_path().is_none_or(|p| self.theme.save(&p).is_err()) {
+                    self.notice_text =
+                        "Appearance applied for this session; preference could not be saved."
+                            .into();
+                }
             }
             _ => {}
         }
@@ -805,7 +843,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut simulation = false;
-    let mut theme = Theme::System;
+    let mut theme = Theme::preferences_path()
+        .as_deref()
+        .map_or(Theme::System, Theme::load);
     let mut smoke = false;
     let mut size = (1080, 720);
     for arg in args {
@@ -881,4 +921,22 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn appearance_round_trips_and_overwrites_atomically() {
+        let home =
+            std::env::temp_dir().join(format!("openperipheral-theme-{}", std::process::id()));
+        let path = home.join("appearance-v1.txt");
+        assert_eq!(Theme::load(&path).label(), "System");
+        for theme in [Theme::Dark, Theme::Light, Theme::System] {
+            theme.save(&path).unwrap();
+            assert_eq!(Theme::load(&path).label(), theme.label());
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(home).unwrap();
+    }
 }

@@ -19,6 +19,7 @@ pub struct Snapshot {
     pub capabilities: Vec<Capability>,
     pub events: Vec<Event>,
     pub hardware_session: String,
+    pub transmission: String,
     pub inventory: Option<Inventory>,
     pub simulated_components: Vec<Component>,
 }
@@ -27,6 +28,7 @@ pub struct Capability {
     pub family: String,
     pub candidate_hid_present: bool,
     pub evidence: String,
+    pub qualification: String,
 }
 #[derive(Debug, Deserialize)]
 pub struct Event {

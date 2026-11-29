@@ -5,6 +5,10 @@ use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
 };
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+    HIDP_BUTTON_CAPS, HIDP_VALUE_CAPS, HidP_GetButtonCaps, HidP_GetValueCaps, HidP_Input,
+    HidP_Output,
+};
 
 type Raw = *mut c_void;
 
@@ -47,6 +51,8 @@ unsafe extern "system" {
         template: Raw,
     ) -> Raw;
     fn CloseHandle(handle: Raw) -> i32;
+    fn CreateMutexW(security: Raw, initial_owner: i32, name: *const u16) -> Raw;
+    fn ReleaseMutex(mutex: Raw) -> i32;
     fn CreateEventW(security: Raw, manual_reset: i32, initial: i32, name: *const u16) -> Raw;
     fn ReadFile(
         file: Raw,
@@ -82,6 +88,39 @@ impl Drop for Handle {
     }
 }
 
+pub(super) struct ProcessLease(Handle);
+impl ProcessLease {
+    pub fn acquire() -> Result<Self, Error> {
+        Self::acquire_named("Global\\OpenPeripheral-DarkCore-Wired-Diagnostic-v1")
+    }
+    fn acquire_named(name: &str) -> Result<Self, Error> {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: The name is terminated and default security is used. Denied access fails closed.
+        let raw = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(classify(io::Error::last_os_error()));
+        }
+        let guard = Handle(raw);
+        // SAFETY: This worker owns the handle. Zero wait rejects a competing process promptly.
+        match unsafe { WaitForSingleObject(raw, 0) } {
+            0 => Ok(Self(guard)),
+            128 => {
+                // SAFETY: WAIT_ABANDONED grants ownership, which is released without opening USB.
+                unsafe { ReleaseMutex(raw) };
+                Err(Error::WorkerFailed)
+            }
+            258 => Err(Error::Contended),
+            _ => Err(classify(io::Error::last_os_error())),
+        }
+    }
+}
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        // SAFETY: The same thread that obtained the mutex releases it before closing the handle.
+        unsafe { ReleaseMutex(self.0.0) };
+    }
+}
+
 struct Preparsed(Raw);
 impl Drop for Preparsed {
     fn drop(&mut self) {
@@ -99,7 +138,37 @@ fn classify(error: io::Error) -> Error {
     }
 }
 
-fn descriptor(file: &Handle) -> Result<(), Error> {
+fn report_ids(data: &Preparsed, kind: i32, mut buttons: u16, mut values: u16) -> Option<Vec<u8>> {
+    if buttons > 4096 || values > 4096 || buttons == 0 && values == 0 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if buttons > 0 {
+        let mut caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(buttons)];
+        // SAFETY: Buffer length is the queried cap count and preparsed data is live.
+        let status =
+            unsafe { HidP_GetButtonCaps(kind, caps.as_mut_ptr(), &mut buttons, data.0 as isize) };
+        if status != 0x0011_0000 || usize::from(buttons) > caps.len() {
+            return None;
+        }
+        ids.extend(caps[..usize::from(buttons)].iter().map(|cap| cap.ReportID));
+    }
+    if values > 0 {
+        let mut caps = vec![HIDP_VALUE_CAPS::default(); usize::from(values)];
+        // SAFETY: Buffer length is the queried cap count and preparsed data is live.
+        let status =
+            unsafe { HidP_GetValueCaps(kind, caps.as_mut_ptr(), &mut values, data.0 as isize) };
+        if status != 0x0011_0000 || usize::from(values) > caps.len() {
+            return None;
+        }
+        ids.extend(caps[..usize::from(values)].iter().map(|cap| cap.ReportID));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+fn descriptor(file: &Handle) -> Result<DescriptorEvidence, Error> {
     let mut attrs = Attributes {
         size: size_of::<Attributes>() as u32,
         vendor: 0,
@@ -122,14 +191,32 @@ fn descriptor(file: &Handle) -> Result<(), Error> {
     let mut caps: Caps = unsafe { zeroed() };
     // SAFETY: The preparsed record and correctly sized HIDP_CAPS are valid.
     let status = unsafe { HidP_GetCaps(data.0, &mut caps) };
-    if status != 0x0011_0000
-        || (caps.page, caps.usage) != (0xff42, 1)
-        || usize::from(caps.input) != LENGTH
-        || usize::from(caps.output) != LENGTH
-    {
+    if status != 0x0011_0000 || (caps.page, caps.usage) != (0xff42, 1) {
         return Err(Error::DescriptorMismatch);
     }
-    Ok(())
+    Ok(DescriptorEvidence {
+        input_bytes: caps.input,
+        output_bytes: caps.output,
+        feature_bytes: caps.feature,
+        input_report_ids: report_ids(&data, HidP_Input, caps.counts[1], caps.counts[2]),
+        output_report_ids: report_ids(&data, HidP_Output, caps.counts[4], caps.counts[5]),
+    })
+}
+
+pub(super) fn inspect() -> Result<DescriptorEvidence, Error> {
+    let path = crate::setup::mouse_path()?;
+    // SAFETY: The path is terminated and desired access is zero. The scope contains no report I/O.
+    let raw = unsafe { CreateFileW(path.as_ptr(), 0, 0, null_mut(), 3, 0, null_mut()) };
+    if raw as isize == -1 {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    let file = Handle(raw);
+    let evidence = descriptor(&file)?;
+    if crate::setup::mouse_path()? != path {
+        return Err(Error::Disconnected);
+    }
+    TRACKER.active()?;
+    Ok(evidence)
 }
 
 struct Pending<'a> {
@@ -229,6 +316,9 @@ fn transfer(
     check(deadline, cancel)?;
     // SAFETY: The stack buffer is borrowed for the complete transfer and the
     // stable OVERLAPPED allocation is drained before the borrow ends.
+    if write {
+        TRANSMISSION.store(1, Ordering::Release);
+    }
     let ok = unsafe {
         if write {
             WriteFile(
@@ -257,6 +347,9 @@ fn transfer(
     operation.inflight = true;
     if finish(&mut operation, deadline, cancel)? != LENGTH {
         return Err(Error::PartialTransfer);
+    }
+    if write {
+        TRANSMISSION.store(2, Ordering::Release);
     }
     Ok(())
 }
@@ -288,7 +381,20 @@ pub(super) fn exchange(
         return Err(classify(io::Error::last_os_error()));
     }
     let file = Handle(raw);
-    descriptor(&file)?;
+    let evidence = descriptor(&file)?;
+    if usize::from(evidence.input_bytes) != LENGTH
+        || usize::from(evidence.output_bytes) != LENGTH
+        || evidence
+            .input_report_ids
+            .as_deref()
+            .is_some_and(|ids| ids != [0])
+        || evidence
+            .output_report_ids
+            .as_deref()
+            .is_some_and(|ids| ids != [0])
+    {
+        return Err(Error::DescriptorMismatch);
+    }
     if crate::setup::mouse_path()? != path {
         return Err(Error::Disconnected);
     }
@@ -305,6 +411,22 @@ pub(super) fn exchange(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn named_kernel_lease_rejects_a_second_owner() {
+        let name = format!("Local\\OpenPeripheral-Lease-Test-{}", std::process::id());
+        let guard = ProcessLease::acquire_named(&name).unwrap();
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| matches!(ProcessLease::acquire_named(&name), Err(Error::Contended)))
+                    .join()
+                    .unwrap()
+            );
+        });
+        drop(guard);
+        assert!(ProcessLease::acquire_named(&name).is_ok());
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
