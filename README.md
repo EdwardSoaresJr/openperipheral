@@ -18,6 +18,10 @@ The diagnostic reads present USB PnP nodes and HID collection metadata through W
 
 For an owner handoff, share the JSON after reviewing it. Separately note the mouse connection mode and the visible product model, firmware, and revision for each relevant device where the existing vendor UI or a visible non-serial label provides it. Record unavailable values as unknown. Repeat for an alternate mouse mode only if it is already configured and can be used normally. Keep the cooling hub connected and record the number of fans and their hub ports if known. No physical rewiring, firmware updates, or mode changes are required. If organization policy prevents execution, run on an approved system or use an approved signed copy.
 
+## Native Windows diagnostic
+
+The Gate B Rust CLI and workspace are documented in the [Windows development guide](docs/development-windows.md). The [offline codec notes](docs/protocols/gate-b-codecs.md) record provenance and physical-test boundaries. The PowerShell bootstrap remains available.
+
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md).

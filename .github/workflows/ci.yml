@@ -1,4 +1,4 @@
-name: Gate A checks
+name: Windows diagnostics
 
 on:
   push:
@@ -36,4 +36,57 @@ jobs:
               throw 'Each CI action must be pinned and listed in the dependency inventory.'
             }
           }
-          'Gate A license inventory present. The current tree has no Rust crate or application package graph, so Rust build, rustfmt, Clippy and crate-license scans are inapplicable.' >> $env:GITHUB_STEP_SUMMARY
+          'CI action pins match the dependency license inventory.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Install pinned Rust and fetch locked dependencies
+        shell: pwsh
+        run: |
+          rustup show
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Verify Rust dependency licenses
+        shell: pwsh
+        run: ./tools/Test-DependencyLicenses.ps1 -NoticesDirectory target/release/third-party-licenses
+      - name: Build Windows workspace offline
+        run: cargo build --workspace --locked --offline
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Unit, integration, protocol and simulation tests
+        run: cargo test --workspace --locked --offline
+      - name: Build release executable offline
+        run: cargo build --release --locked --offline -p openperipheral-cli
+      - name: Verify release with outbound network blocked
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/release/openperipheral.exe).Path
+          $rule = 'OpenPeripheral-CI-' + [guid]::NewGuid().ToString()
+          New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Program $exe -ErrorAction Stop | Out-Null
+          try {
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw 'Version command failed' }
+            & $exe doctor
+            if ($LASTEXITCODE -ne 0) { throw 'Doctor failed' }
+            & $exe devices list --vendor 1B1C --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Inventory failed' }
+            & $exe protocols list
+            if ($LASTEXITCODE -ne 0) { throw 'Registry failed' }
+            & $exe simulate
+            if ($LASTEXITCODE -ne 0) { throw 'Simulation failed' }
+          } finally {
+            Remove-NetFirewallRule -Name $rule -ErrorAction Stop
+          }
+          $sum = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  openperipheral.exe" | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
+          "Release SHA-256: $sum" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Release SHA-256: $sum"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openperipheral-windows-x64-msvc
+          if-no-files-found: error
+          path: |
+            target/release/openperipheral.exe
+            target/release/SHA256SUMS.txt
+            target/release/third-party-licenses
+            LICENSE
+            THIRD_PARTY.md
