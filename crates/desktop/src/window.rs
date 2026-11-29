@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::client::{self, Managed, Snapshot};
+use crate::simulation::{COLORS, EFFECTS, PUMPS, Profile};
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -37,13 +38,7 @@ const REFRESH: usize = 200;
 const EXPORT: usize = 201;
 const SIMULATION: usize = 202;
 const THEME: usize = 203;
-const PREVIEW_COLOR: usize = 204;
-const PREVIEW_COLORS: [(&str, u32); 4] = [
-    ("Cyan", 0x00e4c410),
-    ("Lime", 0x004bdd97),
-    ("Amber", 0x0034b6ff),
-    ("Violet", 0x00eb80bc),
-];
+const PROFILE_CONTROL: usize = 210;
 const BACK: u32 = 0x00f5f3f0;
 const INK: u32 = 0x00342e24;
 const DARK_BACK: u32 = 0x00221e1a;
@@ -239,8 +234,8 @@ struct App {
     export: HWND,
     simulate_button: HWND,
     theme_button: HWND,
-    preview_button: HWND,
-    preview_color: usize,
+    profile_buttons: [HWND; 8],
+    profile: Profile,
     nav: [HWND; 7],
     font: HFONT,
     large: HFONT,
@@ -280,8 +275,14 @@ impl App {
             export: null_mut(),
             simulate_button: null_mut(),
             theme_button: null_mut(),
-            preview_button: null_mut(),
-            preview_color: 0,
+            profile_buttons: [null_mut(); 8],
+            profile: if smoke {
+                Profile::default()
+            } else {
+                Profile::path()
+                    .and_then(|path| Profile::load(&path).ok())
+                    .unwrap_or_default()
+            },
             nav: [null_mut(); 7],
             font: make_font(16, "Segoe UI", 400),
             large: make_font(26, "Segoe UI", 600),
@@ -338,13 +339,10 @@ impl App {
         self.export = self.control("BUTTON", "&Export JSON…", BUTTON, EXPORT, self.font);
         self.simulate_button = self.control("BUTTON", "", BUTTON, SIMULATION, self.font);
         self.theme_button = self.control("BUTTON", "", BUTTON, THEME, self.font);
-        self.preview_button = self.control(
-            "BUTTON",
-            "Next preview color",
-            BUTTON,
-            PREVIEW_COLOR,
-            self.font,
-        );
+        for index in 0..self.profile_buttons.len() {
+            self.profile_buttons[index] =
+                self.control("BUTTON", "", BUTTON, PROFILE_CONTROL + index, self.font);
+        }
         self.notice = self.control("STATIC", "", STATIC, 7, self.font);
         // SAFETY: hwnd is the live main window; the timer only dispatches a local message.
         unsafe {
@@ -388,7 +386,10 @@ impl App {
         let left = 234;
         let span = w - left - 22;
         let side = if w >= 1080 { 236 } else { 0 };
-        let body_height = if self.page == 1 && !self.simulation {
+        let profile_page = self.simulation && (2..=4).contains(&self.page);
+        let body_height = if profile_page {
+            (h - 297).min(405)
+        } else if self.page == 1 && !self.simulation {
             h - 225
         } else {
             (h - 225).min(445)
@@ -420,16 +421,29 @@ impl App {
         place(self.export, left + 110, actions, 129, 31);
         place(self.simulate_button, left + 249, actions, 163, 31);
         place(self.theme_button, 18, h - 76, 180, 32);
-        place(self.preview_button, left, actions + 38, 173, 31);
-        let show_preview = self.has_lighting_preview();
-        unsafe {
-            ShowWindow(
-                self.preview_button,
-                if show_preview { SW_SHOWNA } else { SW_HIDE },
+        let labels = self.profile_labels();
+        let width = span / 4;
+        for (index, (&button, label)) in self.profile_buttons.iter().zip(&labels).enumerate() {
+            place(
+                button,
+                left + (index % 4) as i32 * width,
+                actions + 36 + (index / 4) as i32 * 34,
+                width - 5,
+                30,
             );
+            set(button, label);
+            // SAFETY: Buttons are owned by the main window.
+            unsafe {
+                ShowWindow(button, if label.is_empty() { SW_HIDE } else { SW_SHOWNA });
+            }
         }
-        let offset = if show_preview { 184 } else { 0 };
-        place(self.notice, left + offset, actions + 40, span - offset, 26);
+        place(
+            self.notice,
+            left,
+            actions + if profile_page { 107 } else { 40 },
+            span,
+            26,
+        );
     }
 
     fn refresh(&mut self) {
@@ -475,6 +489,12 @@ impl App {
             }
             self.render();
         }
+        if self.simulation && self.page == 3 && self.profile.effect != 0 {
+            // SAFETY: The preview button belongs to the live window.
+            unsafe {
+                InvalidateRect(self.profile_buttons[1], null(), 0);
+            }
+        }
         if self.smoke
             && (self.status.as_ref().is_some_and(|s| s.inventory_available)
                 && self.started.elapsed() >= Duration::from_millis(500)
@@ -488,7 +508,7 @@ impl App {
                 let cooling = self.body_text();
                 ready &= cooling.contains("2270 RPM") && cooling.contains("29.1 °C");
                 self.command(103);
-                self.command(PREVIEW_COLOR);
+                self.command(PROFILE_CONTROL + 1);
                 ready &= self.body_text().contains("20 LEDs · Solid Lime preview");
             }
             // SAFETY: The smoke test owns this foreground window and its queue.
@@ -545,13 +565,17 @@ impl App {
                 ),
             );
             InvalidateRect(self.window, null(), 1);
-            for button in self.nav.into_iter().chain([
-                self.refresh,
-                self.export,
-                self.simulate_button,
-                self.theme_button,
-                self.preview_button,
-            ]) {
+            for button in self
+                .nav
+                .into_iter()
+                .chain([
+                    self.refresh,
+                    self.export,
+                    self.simulate_button,
+                    self.theme_button,
+                ])
+                .chain(self.profile_buttons)
+            {
                 InvalidateRect(button, null(), 1);
             }
         }
@@ -600,14 +624,14 @@ impl App {
                 &mut text_rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_HIDEPREFIX,
             );
-            if item.CtlID as usize == PREVIEW_COLOR {
+            if self.page == 3 && item.CtlID as usize == PROFILE_CONTROL + 1 {
                 let swatch = RECT {
                     left: item.rcItem.right - 28,
                     right: item.rcItem.right - 10,
                     top: item.rcItem.top + 7,
                     bottom: item.rcItem.bottom - 7,
                 };
-                let brush = CreateSolidBrush(PREVIEW_COLORS[self.preview_color].1);
+                let brush = CreateSolidBrush(self.profile.swatch(self.started.elapsed()));
                 if !brush.is_null() {
                     FillRect(item.hDC, &swatch, brush);
                     DeleteObject(brush);
@@ -632,11 +656,31 @@ impl App {
                 let Some(status) = self.status.as_ref() else {
                     return "Waiting for an inventory snapshot.\r\nUse Refresh if the service is disconnected.".into();
                 };
-                let mut lines = vec![format!("DEVICE INVENTORY  ·  {} USB/HID rows", status.inventory_count), String::new()];
-                if !status.inventory_available { lines.push("Windows inventory is currently unavailable.".into()); }
+                let mut lines = vec![
+                    format!(
+                        "DEVICE INVENTORY  ·  {} USB/HID rows",
+                        status.inventory_count
+                    ),
+                    String::new(),
+                ];
+                if !status.inventory_available {
+                    lines.push("Windows inventory is currently unavailable.".into());
+                }
                 for cap in &status.capabilities {
-                    lines.push(format!("  {:<29}  {}", cap.family, if cap.candidate_hid_present { "Candidate interface present" } else { "Candidate interface absent" }));
-                    lines.push(format!("  Qualification: {}. Evidence: {}.", cap.qualification.replace('_', " "), cap.evidence.replace('_', " ")));
+                    lines.push(format!(
+                        "  {:<29}  {}",
+                        cap.family,
+                        if cap.candidate_hid_present {
+                            "Candidate interface present"
+                        } else {
+                            "Candidate interface absent"
+                        }
+                    ));
+                    lines.push(format!(
+                        "  Qualification: {}. Evidence: {}.",
+                        cap.qualification.replace('_', " "),
+                        cap.evidence.replace('_', " ")
+                    ));
                     lines.push(String::new());
                 }
                 if status.link_devices.is_empty() {
@@ -648,42 +692,71 @@ impl App {
                 } else {
                     lines.push("LINK DOWNSTREAM DEVICES  [SIMULATED]".into());
                     for device in &status.link_devices {
-                        lines.push(format!("  Port {} · Channel {}   {}", device.port, device.channel, device.name));
-                        lines.push(format!("  Type {} · Model {}", device.device_type, device.model_id));
+                        lines.push(format!(
+                            "  Port {} · Channel {}   {}",
+                            device.port, device.channel, device.name
+                        ));
+                        lines.push(format!(
+                            "  Type {} · Model {}",
+                            device.device_type, device.model_id
+                        ));
                     }
                     lines.push(String::new());
                 }
-                if self.page == 1 && let Some(inventory) = &status.inventory {
-                    lines.push(format!("  {:<5} {:<9} {:<7} {:<7} {:<9} {}", "KIND", "VID:PID", "IFACE", "COLL", "USAGE", "PNP REV"));
+                if self.page == 1
+                    && let Some(inventory) = &status.inventory
+                {
+                    lines.push(format!(
+                        "  {:<5} {:<9} {:<7} {:<7} {:<9} {}",
+                        "KIND", "VID:PID", "IFACE", "COLL", "USAGE", "PNP REV"
+                    ));
                     for row in &inventory.devices {
-                        lines.push(format!("  {:<5} {}:{} {:<7} {:<7} {}:{} {}",
-                            row.kind, row.vendor_id.as_deref().unwrap_or("----"), row.product_id.as_deref().unwrap_or("----"),
+                        lines.push(format!(
+                            "  {:<5} {}:{} {:<7} {:<7} {}:{} {}",
+                            row.kind,
+                            row.vendor_id.as_deref().unwrap_or("----"),
+                            row.product_id.as_deref().unwrap_or("----"),
                             row.interface_number.map_or("-".into(), |v| v.to_string()),
                             row.collection_number.map_or("-".into(), |v| v.to_string()),
-                            row.usage_page.as_deref().unwrap_or("----"), row.usage_id.as_deref().unwrap_or("----"),
-                            row.pnp_revision.as_deref().unwrap_or("----")));
+                            row.usage_page.as_deref().unwrap_or("----"),
+                            row.usage_id.as_deref().unwrap_or("----"),
+                            row.pnp_revision.as_deref().unwrap_or("----")
+                        ));
                     }
                 } else if self.page == 0 {
-                    lines.push("Open Devices to inspect VID/PID, HID usage, and PnP revision.".into());
+                    lines.push(
+                        "Open Devices to inspect VID/PID, HID usage, and PnP revision.".into(),
+                    );
                     lines.push("Open Diagnostics for service and session events.".into());
                 }
                 lines.join("\n")
             }
             2 => self.link_page(false),
             3 => self.link_page(true),
-            4 => "PROFILES UNAVAILABLE\n\nProfile editing is disabled until profile format and device write behavior are qualified.".into(),
+            4 if self.simulation => self.profile_summary(),
+            4 => "Enter simulation to save and restore a local LINK profile.".into(),
             5 => {
                 let mut lines = vec!["SERVICE EVENTS".to_string(), self.connection_text.clone()];
                 if let Some(status) = &self.status {
                     lines.push(format!("Hardware session: {}", status.hardware_session));
-                    lines.push(format!("Output transmission: {}", status.transmission.replace('_', " ")));
+                    lines.push(format!(
+                        "Output transmission: {}",
+                        status.transmission.replace('_', " ")
+                    ));
                     lines.push("Detected and candidate describe passive evidence only.".into());
                     lines.push("Experimentally observed and verified capabilities require separate physical evidence.".into());
                     if status.hardware_session == "quarantined" {
                         lines.push("Do not retry. Wait for terminal completion and review the bench recovery procedure.".into());
                     }
-                    lines.extend(status.events.iter().map(|event| format!("{} · {}", event.code, event.mode)));
-                    if status.events.is_empty() { lines.push("No diagnostic event in the current snapshot.".into()); }
+                    lines.extend(
+                        status
+                            .events
+                            .iter()
+                            .map(|event| format!("{} · {}", event.code, event.mode)),
+                    );
+                    if status.events.is_empty() {
+                        lines.push("No diagnostic event in the current snapshot.".into());
+                    }
                 }
                 if !self.events.is_empty() {
                     lines.push("\nThis session".into());
@@ -691,21 +764,125 @@ impl App {
                 }
                 lines.join("\n")
             }
-            _ => format!("APPEARANCE\n\nCurrent: {}. Select Appearance to cycle System, Dark, and Light.\nThe preference is stored locally for your Windows user.\n\nABOUT\n\nOpenPeripheral {}\nA local desktop for passive inventory and clearly marked simulation.\nCompanion protocol: IPC v1. Service lifetime is managed by this window.\n\nLICENSE\n\nGPL-3.0-only. See LICENSE and third-party-licenses in the distribution.\nSource: github.com/EdwardSoaresJr/openperipheral",
-                self.theme.label(), env!("CARGO_PKG_VERSION")),
+            _ => format!(
+                "APPEARANCE\n\nCurrent: {}. Select Appearance to cycle System, Dark, and Light.\nThe preference is stored locally for your Windows user.\n\nABOUT\n\nOpenPeripheral {}\nA local desktop for passive inventory and clearly marked simulation.\nCompanion protocol: IPC v1. Service lifetime is managed by this window.\n\nLICENSE\n\nGPL-3.0-only. See LICENSE and third-party-licenses in the distribution.\nSource: github.com/EdwardSoaresJr/openperipheral",
+                self.theme.label(),
+                env!("CARGO_PKG_VERSION")
+            ),
         };
         output.replace('\n', "\r\n")
     }
 
-    fn has_lighting_preview(&self) -> bool {
-        self.page == 3
-            && self.simulation
-            && self.status.as_ref().is_some_and(|status| {
-                status
-                    .link_devices
-                    .iter()
-                    .any(|device| device.led_count.is_some())
-            })
+    fn profile_labels(&self) -> [String; 8] {
+        let mut labels = std::array::from_fn(|_| String::new());
+        if !self.simulation {
+            return labels;
+        }
+        match self.page {
+            2 => {
+                labels[0] = if self.profile.fixed {
+                    "Mode: Fixed"
+                } else {
+                    "Mode: Curve"
+                }
+                .into();
+                labels[1] = if self.profile.cpu_source {
+                    "Source: CPU"
+                } else {
+                    "Source: Coolant"
+                }
+                .into();
+                labels[2] = format!("Load: {}", ["Idle", "Gaming", "Stress"][self.profile.load]);
+                labels[3] = format!("Pump: {}", PUMPS[self.profile.pump].0);
+                if self.profile.fixed {
+                    labels[4] = "Fan −5%".into();
+                    labels[5] = "Fan +5%".into();
+                } else {
+                    for (point, label) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                        labels[4 + point] = format!("{label}: {}%", self.profile.curve[point]);
+                    }
+                }
+            }
+            3 => {
+                labels[0] = format!("Effect: {}", EFFECTS[self.profile.effect]);
+                labels[1] = "Next color".into();
+            }
+            4 => {
+                labels[0] = "Save profile".into();
+                labels[1] = "Load saved".into();
+                labels[2] = "Reset demo".into();
+            }
+            _ => {}
+        }
+        labels
+    }
+
+    fn profile_summary(&self) -> String {
+        let source = if self.profile.cpu_source {
+            "CPU"
+        } else {
+            "Coolant"
+        };
+        let cooling = if self.profile.fixed {
+            format!("Fixed fan duty  {}%", self.profile.fixed_percent)
+        } else {
+            let [low, mid, high] = self.profile.curve;
+            let [cold, warm, hot] = self.profile.curve_temperatures();
+            format!(
+                "Fan curve ({source})  {cold} °C / {low}%  ·  {warm} °C / {mid}%  ·  {hot} °C / {high}%"
+            )
+        };
+        format!(
+            "LOCAL PROFILE  [SIMULATED]\n\n{cooling}\nPump  {}\nLighting  {} / {}\n\nSave applies to this Windows user. Load saved restores the last saved profile.",
+            PUMPS[self.profile.pump].0, EFFECTS[self.profile.effect], COLORS[self.profile.color].0
+        )
+    }
+
+    fn change_profile(&mut self, index: usize) {
+        if self.profile_labels()[index].is_empty() {
+            return;
+        }
+        match (self.page, index) {
+            (2, 0) => self.profile.fixed = !self.profile.fixed,
+            (2, 1) => self.profile.cpu_source = !self.profile.cpu_source,
+            (2, 2) => self.profile.load = (self.profile.load + 1) % 3,
+            (2, 3) => self.profile.pump = (self.profile.pump + 1) % PUMPS.len(),
+            (2, 4) if self.profile.fixed => {
+                self.profile.fixed_percent = self.profile.fixed_percent.saturating_sub(5).max(20)
+            }
+            (2, 5) if self.profile.fixed => {
+                self.profile.fixed_percent = (self.profile.fixed_percent + 5).min(100)
+            }
+            (2, 4..=6) => {
+                let point = index - 4;
+                let minimum = point.checked_sub(1).map_or(20, |i| self.profile.curve[i]);
+                let maximum = self.profile.curve.get(point + 1).copied().unwrap_or(100);
+                let next = self.profile.curve[point] + 5;
+                self.profile.curve[point] = if next > maximum { minimum } else { next };
+            }
+            (3, 0) => self.profile.effect = (self.profile.effect + 1) % EFFECTS.len(),
+            (3, 1) => self.profile.color = (self.profile.color + 1) % COLORS.len(),
+            (4, 0) => {
+                self.notice_text =
+                    if Profile::path().is_some_and(|path| self.profile.save(&path).is_ok()) {
+                        "Simulation profile saved.".into()
+                    } else {
+                        "Could not save the simulation profile.".into()
+                    };
+            }
+            (4, 1) => {
+                self.notice_text = if let Some(profile) =
+                    Profile::path().and_then(|path| Profile::load(&path).ok())
+                {
+                    self.profile = profile;
+                    "Saved simulation profile loaded.".into()
+                } else {
+                    "No readable saved simulation profile.".into()
+                };
+            }
+            (4, 2) => self.profile = Profile::default(),
+            _ => {}
+        }
     }
 
     fn link_page(&self, lighting: bool) -> String {
@@ -728,6 +905,27 @@ impl App {
             }
             .to_owned(),
         ];
+        let baseline = status
+            .link_devices
+            .iter()
+            .find_map(|device| device.coolant_tenths_c)
+            .unwrap_or(291);
+        let (coolant, cpu) = self.profile.temperatures(baseline);
+        let duty = self.profile.duty(baseline);
+        if !lighting {
+            let (source, temperature) = if self.profile.cpu_source {
+                ("CPU", cpu)
+            } else {
+                ("Coolant", coolant)
+            };
+            lines.push(format!(
+                "\n{}: {:.1} °C  ·  Fan target: {}% ({})",
+                source,
+                f32::from(temperature) / 10.0,
+                duty,
+                if self.profile.fixed { "fixed" } else { "curve" }
+            ));
+        }
         for device in &status.link_devices {
             lines.push(format!(
                 "\nPort {} · Channel {}   {}",
@@ -738,20 +936,24 @@ impl App {
                     || "  LED capabilities unavailable".into(),
                     |count| {
                         format!(
-                            "  {count} LEDs · Solid {} preview",
-                            PREVIEW_COLORS[self.preview_color].0
+                            "  {count} LEDs · {} {} preview",
+                            EFFECTS[self.profile.effect], COLORS[self.profile.color].0
                         )
                     },
                 ));
             } else if let Some(rpm) = device.fan_rpm {
-                lines.push(format!("  Fan speed        {rpm} RPM"));
+                lines.push(format!(
+                    "  Fan speed        {} RPM",
+                    u32::from(rpm) * u32::from(duty) / 45
+                ));
             } else if device.pump_rpm.is_some() || device.coolant_tenths_c.is_some() {
-                let pump = device
-                    .pump_rpm
-                    .map_or_else(|| "Unavailable".into(), |rpm| format!("{rpm} RPM"));
+                let pump = device.pump_rpm.map_or_else(
+                    || "Unavailable".into(),
+                    |_| format!("{} RPM", PUMPS[self.profile.pump].1),
+                );
                 let coolant = device.coolant_tenths_c.map_or_else(
                     || "Unavailable".into(),
-                    |value| format!("{:.1} °C", f32::from(value) / 10.0),
+                    |_| format!("{:.1} °C", f32::from(coolant) / 10.0),
                 );
                 lines.push(format!(
                     "  Pump speed       {pump}\n  Coolant          {coolant}"
@@ -786,9 +988,7 @@ impl App {
                 self.status = None;
                 self.refresh();
             }
-            PREVIEW_COLOR if self.has_lighting_preview() => {
-                self.preview_color = (self.preview_color + 1) % PREVIEW_COLORS.len();
-            }
+            PROFILE_CONTROL..=217 if self.simulation => self.change_profile(id - PROFILE_CONTROL),
             THEME => {
                 self.theme = self.theme.next();
                 self.palette = Palette::new(self.theme.dark());

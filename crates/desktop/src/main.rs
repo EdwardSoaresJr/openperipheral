@@ -3,6 +3,8 @@
 
 mod client;
 #[cfg(windows)]
+mod simulation;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]

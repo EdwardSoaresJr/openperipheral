@@ -5,6 +5,42 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_openperipheral"))
 }
 
+#[test]
+fn offline_link_decode_labels_data_and_omits_device_id() {
+    let dir =
+        std::env::temp_dir().join(format!("openperipheral-link-decode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = ["topology.bin", "speed.bin", "temperature.bin"].map(|name| dir.join(name));
+    let mut topology = [0; 512];
+    topology[4..7].copy_from_slice(&[0x21, 0, 1]);
+    topology[9] = 17;
+    topology[14] = 4;
+    topology[15..19].copy_from_slice(b"TEST");
+    let mut speed = [0; 512];
+    speed[4..8].copy_from_slice(&[0x25, 0, 2, 1]);
+    speed[11..13].copy_from_slice(&2270u16.to_le_bytes());
+    let mut temperature = [0; 512];
+    temperature[4..8].copy_from_slice(&[0x10, 0, 2, 1]);
+    temperature[11..13].copy_from_slice(&291i16.to_le_bytes());
+    for (path, data) in paths.iter().zip([topology, speed, temperature]) {
+        std::fs::write(path, data).unwrap();
+    }
+    let run = cli()
+        .args(["link", "decode", "2"])
+        .args(&paths)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(run.status.success());
+    let output = String::from_utf8(run.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["live"], false);
+    assert_eq!(report["qualification"], "upstream_candidate");
+    assert_eq!(report["devices"][0]["pump_rpm"], 2270);
+    assert_eq!(report["devices"][0]["coolant_tenths_c"], 291);
+    assert!(!output.contains("TEST"));
+}
+
 #[cfg(windows)]
 #[test]
 fn firmware_command_is_gated_before_enumeration() {
